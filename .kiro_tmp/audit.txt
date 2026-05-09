@@ -1,0 +1,95 @@
+
+=== gateway ===
+{"service":"gateway-api","status":"healthy","cors_origins":["http://localhost:5173"],"shields":["ids-shield","rate-limiter","rbac","jwt-auth"]}
+
+=== auth ===
+{"service":"auth-service","status":"healthy"}
+
+=== file ===
+{"service":"file-service","status":"healthy"}
+
+=== audit ===
+{"service":"audit-service","status":"healthy"}
+
+=== alert ===
+{"service":"alert-service","status":"running"}
+
+=== risk ===
+{"service":"risk-service","status":"healthy"}
+
+=== frontend ===
+200
+
+=== register_admin ===
+{"id":"ee80901a-e0a0-400e-b886-546420447b7d","email":"admin_1778299666@test.com","role":"SUPER_ADMIN","department":"security","status":"ACTIVE"}
+
+=== login_admin ===
+{"access_token":"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJlZTgwOTAxYS1lMGEwLTQwMGUtYjg4Ni01NDY0MjA0NDdiN2QiLCJlbWFpbCI6ImFkbWluXzE3NzgyOTk2NjZAdGVzdC5jb20iLCJyb2xlIjoiU1VQRVJfQURNSU4iLCJvcmdfaWQiOm51bGwsInNlc3Npb25faWQiOiI1ZTYyZTBlZS0zZDczLTRhODgtOTI1Yi1hZWVjMGIwYjA1ODkiLCJyaXNrX3Njb3JlIjowLCJleHAiOjE3NzgzMDA1Njd9.J2yX95QQ_YIqm_ZbUX7-J4PrfNqLDVMt6Xd_u4iRe8A","refresh_token":"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJlZTgwOTAxYS1lMGEwLTQwMGUtYjg4Ni01NDY0MjA0NDdiN2QiLCJzZXNzaW9uX2lkIjoiNWU2MmUwZWUtM2Q3My00YTg4LTkyNWItYWVlYzBiMGIwNTg5IiwiZXhwIjoxNzc4MzI4NDY3LCJ0eXBlIjoicmVmcmVzaCJ9.S-Fb5K5IBbyzDmjYAcXDiZyQYd1-EZydzIMEaETDrjo","token_type":"bearer","expires_in":900,"otp_required":false,"risk_score":0,"risk_level":"LOW","user":{"id":"ee80901a-e0a0-400e-b886-546420447b7d","email":"admin_1778299666@test.com","role":"SUPER_ADMIN","org_id":null,"device_trusted":false}}
+
+=== seed_policies ===
+{"created":["SUPER_ADMIN","SECURITY_ADMIN","DEPT_HEAD","MANAGER","EMPLOYEE","AUDITOR"],"skipped":[]}
+
+=== create_org ===
+{"id":"eda41f61-5a9b-40ba-8754-54ae10eccde7","name":"Test Corp","domain":"testcorp-1778299666@test.com.com","country":"IN","created_at":"2026-05-09T04:07:47.802776","message":"Organization created with default departments."}
+
+=== list_orgs ===
+[{"id":"eda41f61-5a9b-40ba-8754-54ae10eccde7","name":"Test Corp","domain":"testcorp-1778299666@test.com.com","industry":null,"country":"IN","created_at":"2026-05-09T04:07:47.802776"}]
+
+=== departments ===
+[{"id":"7efd54cf-3a93-44c3-89bc-96fa876549a7","name":"Engineering","org_id":"eda41f61-5a9b-40ba-8754-54ae10eccde7","created_at":"2026-05-09T04:07:47.810557"},{"id":"f16588dc-206a-4933-bca7-96899dace611","name":"Finance","org_id":"eda41f61-5a9b-40ba-8754-54ae10eccde7","created_at":"2026-05-09T04:07:47.810557"},{"id":"85db1278-1806-4ee7-913e-974214127979","name":"HR","org_id":"eda41f61-5a9b-40ba-8754-54ae10eccde7","created_at":"2026-05-09T04:07:47.810557"},{"id":"77c6e148-0227-48f0-815e-d03275f475a0","name":"Security","org_id":"eda41f61-5a9b-40ba-8754-54ae10eccde7","created_at":"2026-05-09T04:07:47.810557"},{"id":"b99f3ff8-d6c0-4f81-a015-1286886e3645","name":"Legal","org_id":"eda41f61-5a9b-40ba-8754-54ae10eccde7","created_at":"2026-05-09T04:07:47.810557"},{"id":"012c0859-c65a-42e2-8bec-4553a405bb73","name":"Operations","org_id":"eda41f61-5a9b-40ba-8754-54ae10eccde7","created_at":"2026-05-09T04:07:47.810557"}]
+
+=== provision ===
+{"user_id":"e0297ddb-61c3-4acb-a6f3-2c7e2f7ea489","activation_code":"Pj9YaNIzry_yjHcIZKROIDZl10D7xCYHEhbZ3tgxygE","expires_at":"2026-05-16T04:07:48.037361","message":"Employee provisioned. Share the activation code securely."}
+
+=== activate ===
+{"message":"Account activated successfully. You can now log in."}
+
+=== login_employee ===
+{"access_token":"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJlMDI5N2RkYi02MWMzLTRhY2ItYTZmMy0yYzdlMmY3ZWE0ODkiLCJlbWFpbCI6ImF1ZGl0XzE3NzgyOTk2NjZAdGVzdC5jb20iLCJyb2xlIjoiRU1QTE9ZRUUiLCJvcmdfaWQiOiJlZGE0MWY2MS01YTliLTQwYmEtODc1NC01NGFlMTBlY2NkZTciLCJzZXNzaW9uX2lkIjoiODZjN2E2ODktMDhkMi00MDUzLTgyMDktZWE2MjQxMDUxOGI1Iiwicmlza19zY29yZSI6MCwiZXhwIjoxNzc4MzAwNTY4fQ.iv4WJxfPuuMjMs4HeDLOYymZr_SJxZgWSTWe_3Ghtpc","refresh_token":"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJlMDI5N2RkYi02MWMzLTRhY2ItYTZmMy0yYzdlMmY3ZWE0ODkiLCJzZXNzaW9uX2lkIjoiODZjN2E2ODktMDhkMi00MDUzLTgyMDktZWE2MjQxMDUxOGI1IiwiZXhwIjoxNzc4MzI4NDY4LCJ0eXBlIjoicmVmcmVzaCJ9.3Q-YZrEXXWWbPXYiqaUsM5iIByJDncdiJhAMvJh9bNA","token_type":"bearer","expires_in":900,"otp_required":false,"risk_score":0,"risk_level":"LOW","user":{"id":"e0297ddb-61c3-4acb-a6f3-2c7e2f7ea489","email":"audit_1778299666@test.com","role":"EMPLOYEE","org_id":"eda41f61-5a9b-40ba-8754-54ae10eccde7","device_trusted":false}}
+
+=== upload ===
+{"file":{"id":"6e678892-1636-440e-93ca-d34945da09e1","filename":"audit_test.pdf","stored_name":"54fd36f2-e996-4567-b819-032f5bc77524-audit_test.pdf.enc","sha256":"bdf1c166bc83c43d756ca915d17046cee939934bba3dd60f7c00421098a3d6d3","status":"QUARANTINED","encrypted":true},"risk_score":20,"message":"Upload successful. DLP scan queued."}
+
+=== file_after_scan ===
+{"id":"6e678892-1636-440e-93ca-d34945da09e1","filename":"audit_test.pdf","stored_name":"54fd36f2-e996-4567-b819-032f5bc77524-audit_test.pdf.enc","size":22,"mime_type":"application/pdf","sha256":"bdf1c166bc83c43d756ca915d17046cee939934bba3dd60f7c00421098a3d6d3","sensitivity":"INTERNAL","status":"ACTIVE","risk_score":0,"encrypted":true,"created_at":"2026-05-09T04:07:48.642216"}
+
+=== download ===
+HTTP:200
+
+=== create_share ===
+{"share_id":"b4a71ed9-8bbf-485c-9478-469c7a19aa97","share_token":"QbHClORq5tS4QZbJtr6h3NjjsIeZdc11t8g0TBNvgBg","recipient":"vendor@ext.com","expiry":"2026-05-09T05:07:55.016720+00:00","max_downloads":2,"device_lock":false,"watermark":true}
+
+=== share_download ===
+HTTP:200
+
+=== list_files ===
+count=1
+
+=== list_users ===
+count=2
+
+=== list_shares ===
+count=0
+
+=== audit_events ===
+count=8
+
+=== audit_verify ===
+{"valid":true,"total_logs":8,"first_hash":"37161a8cd33a4cec3e29483b3176330dd23e1337d127dffa49bc530799a5f2e4","last_hash":"0a770a3bf07e72b3113129bcf03895baba8162a55a350f0d6464923de4fb8519","error":null}
+
+=== alerts ===
+count=0
+
+=== risk_profiles ===
+{"profiles":[{"user_id":"e0297ddb-61c3-4acb-a6f3-2c7e2f7ea489","risk_score":20.0,"risk_level":"LOW","recommended_action":"ALLOW","score_count":3}]}
+
+=== rbac_employee_denied ===
+{"detail":"Access denied. Required: SUPER_ADMIN, SECURITY_ADMIN, AUDITOR. Your role: EMPLOYEE"}
+
+=== logout ===
+{"message":"Logged out successfully"}
+
+=== token_revoked ===
+{"detail":"Token has been revoked. Please log in again."}
+
+=== AUDIT COMPLETE ===
