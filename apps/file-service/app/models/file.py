@@ -21,6 +21,10 @@ class File(Base):
         nullable=False,
     )
 
+    org_id = Column(
+        UUID(as_uuid=True),
+    )
+
     filename = Column(
         String,
         nullable=False,

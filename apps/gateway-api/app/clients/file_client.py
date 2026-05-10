@@ -9,11 +9,11 @@ from app.clients.config import FILE_URL
 UPLOAD_TIMEOUT = 3600.0  # 1 hour max for very large files
 
 
-async def upload(owner_id: str, filename: str, content: bytes, content_type: str, sensitivity: str = "INTERNAL"):
+async def upload(owner_id: str, org_id: str, filename: str, content: bytes, content_type: str, sensitivity: str = "INTERNAL"):
     async with httpx.AsyncClient(timeout=UPLOAD_TIMEOUT) as client:
         response = await client.post(
             f"{FILE_URL}/files/upload",
-            params={"owner_id": owner_id, "sensitivity": sensitivity},
+            params={"owner_id": owner_id, "org_id": org_id, "sensitivity": sensitivity},
             files={"file": (filename, content, content_type)},
         )
     if response.status_code >= 400:
@@ -26,11 +26,13 @@ async def upload(owner_id: str, filename: str, content: bytes, content_type: str
     return response.json()
 
 
-async def list_files(owner_id: Optional[str] = None):
+async def list_files(owner_id: Optional[str] = None, org_id: Optional[str] = None):
     async with httpx.AsyncClient() as client:
         params = {}
         if owner_id:
             params["owner_id"] = owner_id
+        if org_id:
+            params["org_id"] = org_id
         response = await client.get(f"{FILE_URL}/files/", params=params)
     return response.json()
 
@@ -47,12 +49,12 @@ async def get_file(file_id: str):
     return response.json()
 
 
-async def download_file(file_id: str, user_id: str):
+async def download_file(file_id: str, user_id: str, org_id: Optional[str] = None):
     """Download and decrypt file — returns a FastAPI Response to stream to client."""
     async with httpx.AsyncClient(timeout=3600.0) as client:  # 1hr for large files
         response = await client.get(
             f"{FILE_URL}/files/{file_id}/download",
-            params={"user_id": user_id},
+            params={"user_id": user_id, "org_id": org_id},
         )
     if response.status_code != 200:
         try:

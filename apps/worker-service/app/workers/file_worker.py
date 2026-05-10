@@ -14,23 +14,48 @@ logger = logging.getLogger(__name__)
 def process_job(job: dict):
     file_id = job["file_id"]
     owner_id = job["owner_id"]
+    filename = job.get("filename", "")
     stored_name = job.get("stored_name", "")
+    mime_type = job.get("mime_type", "")
     # sensitivity is now passed from gateway-api via the queue payload
     sensitivity = job.get("sensitivity", "INTERNAL")
 
-    logger.info(f"Processing job: file_id={file_id} owner_id={owner_id} sensitivity={sensitivity}")
+    logger.info(f"Processing job: file_id={file_id} owner_id={owner_id} filename={filename} sensitivity={sensitivity}")
 
-    # 1. Run DLP scan on file content
+    # 1. Run DLP scan on file content (skip for large binary files)
     dlp_clean = True
     dlp_matches = []
+    
+    # Heuristic: skip DLP text scan for binary files (>10MB) likely to be media or complex formats
+    # Scanning raw binary as text causes massive false positives (PAN/Aadhaar matches)
+    binary_extensions = [
+        ".mp4", ".mp3", ".avi", ".mov", ".mkv", ".wav", ".flv", ".wmv",  # Media
+        ".pptx", ".docx", ".xlsx", ".zip", ".tar", ".gz", ".7z",         # Complex/Compressed
+        ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".exe", ".bin"         # Binary/Images
+    ]
+    is_binary = (
+        any(filename.lower().endswith(ext) for ext in binary_extensions) or
+        (mime_type and (
+            mime_type.startswith("video/") or 
+            mime_type.startswith("audio/") or 
+            mime_type.startswith("image/") or
+            mime_type == "application/pdf" or
+            mime_type == "application/zip" or
+            "officedocument" in mime_type.lower()
+        ))
+    )
+    
     try:
         content = get_file_content(stored_name)
         if content:
-            try:
-                text = content.decode("utf-8", errors="ignore")
-            except Exception:
-                text = ""
-            dlp_clean, dlp_matches = scan_content(text)
+            if is_binary and len(content) > 5 * 1024 * 1024:
+                logger.info(f"Skipping DLP text scan for large binary/complex file: {filename}")
+            else:
+                try:
+                    text = content.decode("utf-8", errors="ignore")
+                except Exception:
+                    text = ""
+                dlp_clean, dlp_matches = scan_content(text)
     except Exception as e:
         logger.warning(f"DLP scan failed: {e} — treating as clean")
 
@@ -44,10 +69,11 @@ def process_job(job: dict):
     score = risk_result.get("risk_score", 0)
 
     # 3. Determine final file status
-    # DLP match overrides risk score — quarantine immediately
+    # DLP match adds a significant risk penalty
     if not dlp_clean:
         final_status = "QUARANTINED"
-        final_score = max(score, 90)
+        # Significant penalty for sensitive data findings, but allow the ML score to contribute
+        final_score = min(score + 60, 100)
         logger.warning(f"DLP matches found for file_id={file_id}: {dlp_matches}")
     elif score >= 80:
         final_status = "QUARANTINED"

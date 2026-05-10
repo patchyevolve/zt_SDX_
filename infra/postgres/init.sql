@@ -105,6 +105,7 @@ CREATE TABLE IF NOT EXISTS invitations (
 CREATE TABLE IF NOT EXISTS files (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     owner_id UUID REFERENCES users(id),
+    org_id UUID REFERENCES organizations(id),
     filename VARCHAR NOT NULL,
     stored_name VARCHAR NOT NULL,
     mime_type VARCHAR(128),

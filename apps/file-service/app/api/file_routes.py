@@ -36,6 +36,7 @@ router = APIRouter(prefix="/files", tags=["files"])
 @router.post("/upload")
 async def upload(
     owner_id: str,
+    org_id: Optional[str] = None,
     sensitivity: str = "INTERNAL",
     file: UploadFile = UploadFileType(...),
     db: Session = Depends(get_db),
@@ -84,6 +85,7 @@ async def upload(
     saved = create_file(
         db=db,
         owner_id=owner_id,
+        org_id=org_id,
         filename=filename,
         stored_name=stored_name,
         mime_type=content_type,
@@ -98,6 +100,7 @@ async def upload(
         "id": str(saved.id),
         "filename": cast(str, saved.filename),
         "stored_name": cast(str, saved.stored_name),
+        "mime_type": cast(str, saved.mime_type),
         "sha256": cast(str, saved.sha256),
         "status": cast(str, saved.status),
         "encrypted": True,
@@ -129,9 +132,10 @@ def patch_risk(
 @router.get("/")
 def get_files(
     owner_id: Optional[str] = None,
+    org_id: Optional[str] = None,
     db: Session = Depends(get_db),
 ):
-    files = list_files(db, owner_id=owner_id)
+    files = list_files(db, owner_id=owner_id, org_id=org_id)
     return {
         "files": [
             {
@@ -334,14 +338,19 @@ def get_file_endpoint(file_id: str, db: Session = Depends(get_db)):
 def download_file(
     file_id: str,
     user_id: str,
+    org_id: Optional[str] = None,
     db: Session = Depends(get_db),
 ):
     file = get_file(db, file_id)
     if file is None:
         raise HTTPException(status_code=404, detail="File not found")
 
-    if str(file.owner_id) != user_id:
-        raise HTTPException(status_code=403, detail="Access denied. You do not own this file.")
+    # Organization-wide exchange: allow if owner OR same organization
+    is_owner = str(file.owner_id) == user_id
+    is_same_org = org_id and str(file.org_id) == org_id
+    
+    if not (is_owner or is_same_org):
+        raise HTTPException(status_code=403, detail="Access denied. This file belongs to another organization.")
 
     if cast(str, file.status) == "QUARANTINED":
         raise HTTPException(

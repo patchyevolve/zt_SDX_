@@ -61,10 +61,11 @@ class MLModel:
         100 = highly anomalous
         """
         if not self.is_ready():
-            # No model trained yet — return neutral score
-            # This means ML contributes nothing on day 1 (rule engine carries it)
-            logger.debug("ML model not loaded, returning neutral score 50")
-            return 50.0
+            # No model trained yet — return low risk score (0.0) instead of neutral (50.0)
+            # This ensures that on Day 1, the rule engine is the primary driver
+            # and we don't penalize users/files by default.
+            logger.debug("ML model not loaded, returning base score 0.0")
+            return 0.0
 
         X = _vector_to_array(vector)
 

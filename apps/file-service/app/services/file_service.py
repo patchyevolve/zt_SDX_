@@ -10,6 +10,7 @@ from app.models.share import Share
 def create_file(
     db: Session,
     owner_id: str,
+    org_id: Optional[str],
     filename: str,
     stored_name: str,
     mime_type: str,
@@ -21,13 +22,14 @@ def create_file(
 ):
     file = File(
         owner_id=owner_id,
+        org_id=org_id,
         filename=filename,
         stored_name=stored_name,
         mime_type=mime_type,
         size=size,
         sha256=sha256,
         sensitivity=sensitivity,
-        status=status,
+        status="SCANNING",
         risk_score=0,
         dek_wrapped=dek_wrapped,
     )
@@ -41,10 +43,12 @@ def get_file(db: Session, file_id: str):
     return db.query(File).filter(File.id == file_id).first()
 
 
-def list_files(db: Session, owner_id: Optional[str] = None):
+def list_files(db: Session, owner_id: Optional[str] = None, org_id: Optional[str] = None):
     query = db.query(File)
     if owner_id:
         query = query.filter(File.owner_id == owner_id)
+    if org_id:
+        query = query.filter(File.org_id == org_id)
     return query.order_by(File.created_at.desc()).all()
 
 

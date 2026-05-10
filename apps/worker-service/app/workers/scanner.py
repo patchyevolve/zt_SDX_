@@ -13,7 +13,7 @@ PATTERNS = {
         "description": "Aadhaar Number (India)",
     },
     "API_KEY": {
-        "regex": r"\b(eyJ[A-Za-z0-9_-]{1,100}\.eyJ[A-Za-z0-9_-]{1,100})\b",
+        "regex": r"\beyJ[A-Za-z0-9-_]+\.[A-Za-z0-9-_]+\.[A-Za-z0-9-_]+\b",
         "description": "JWT / Bearer token in content",
     },
     "PASSWORD": {

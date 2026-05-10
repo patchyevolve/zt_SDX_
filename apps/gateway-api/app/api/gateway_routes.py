@@ -216,6 +216,7 @@ async def upload(
 
     uploaded = await file_client.upload(
         owner_id=user["id"],
+        org_id=user.get("org_id"),
         filename=file.filename or "unknown",
         content=content,
         content_type=file.content_type or "application/octet-stream",
@@ -228,7 +229,9 @@ async def upload(
     enqueue({
         "file_id": uploaded["id"],
         "owner_id": user["id"],
+        "filename": uploaded["filename"],
         "stored_name": uploaded["stored_name"],
+        "mime_type": uploaded["mime_type"],
         "sensitivity": sensitivity,
         "action": "SCAN",
     })
@@ -248,10 +251,11 @@ async def upload(
     }
 
 
-@router.get("/files", summary="List files for current user")
+@router.get("/files", summary="List files for current organization")
 async def list_files(token: str = Depends(get_token)):
     user = await auth_client.me(token)
-    return await file_client.list_files(owner_id=user["id"])
+    # Organization-wide file exchange: list all files in the user's organization
+    return await file_client.list_files(org_id=user.get("org_id"))
 
 
 @router.get("/files/{file_id}", summary="Get file metadata")
@@ -297,7 +301,7 @@ async def download_file(request: Request, file_id: str, token: str = Depends(get
             },
         )
 
-    result = await file_client.download_file(file_id=file_id, user_id=user["id"])
+    result = await file_client.download_file(file_id=file_id, user_id=user["id"], org_id=user.get("org_id"))
 
     # Propagate errors from file-service (quarantined, not found, wrong owner)
     if isinstance(result, dict) and "detail" in result:

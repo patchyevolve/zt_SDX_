@@ -4,7 +4,7 @@ import { Upload, Download, Trash2, Share2, RefreshCw, Lock, Copy, Check, X, Aler
 
 const SENSITIVITIES = ["PUBLIC", "INTERNAL", "CONFIDENTIAL", "SECRET"];
 const SENS_COLOR = { PUBLIC: "#10b981", INTERNAL: "#3b82f6", CONFIDENTIAL: "#f59e0b", SECRET: "#ef4444" };
-const STAT_COLOR = { ACTIVE: "#10b981", QUARANTINED: "#f59e0b", BLOCKED: "#ef4444", SUSPENDED: "#ef4444" };
+const STAT_COLOR = { ACTIVE: "#10b981", SCANNING: "#3b82f6", QUARANTINED: "#f59e0b", BLOCKED: "#ef4444", SUSPENDED: "#ef4444" };
 
 function Badge({ label, color }) {
   const c = color || "#64748b";
@@ -89,15 +89,15 @@ export default function Files() {
     load();
   }, [load]);
 
-  // Auto-refresh every 10s if any file is QUARANTINED
+  // Auto-refresh every 10s if any file is SCANNING
   useEffect(() => {
-    const hasQuarantined = files.some((f) => f.status === "QUARANTINED");
-    if (hasQuarantined) {
+    const isScanning = files.some((f) => f.status === "SCANNING");
+    if (isScanning) {
       autoRefreshRef.current = setInterval(() => {
         listFiles()
           .then((r) => setFiles(r.data?.files || []))
           .catch(() => {});
-      }, 10000);
+      }, 5000); // Faster refresh while scanning
     } else {
       clearInterval(autoRefreshRef.current);
     }
@@ -219,7 +219,7 @@ export default function Files() {
     setTimeout(() => setCopiedLink(false), 2000);
   };
 
-  const hasQuarantined = files.some((f) => f.status === "QUARANTINED");
+  const isScanning = files.some((f) => f.status === "SCANNING");
 
   return (
     <div style={{ animation: "fadeIn 0.5s ease-out" }}>
@@ -238,10 +238,10 @@ export default function Files() {
           <h1 style={{ fontSize: 28, fontWeight: 800, color: "#f8fafc", margin: 0, letterSpacing: "-0.02em" }}>
             Asset <span style={{ color: "#3b82f6" }}>Registry</span>
           </h1>
-          {hasQuarantined && (
-            <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 12, fontSize: 13, color: "#f59e0b", background: "rgba(245, 158, 11, 0.1)", padding: "6px 12px", borderRadius: 8, width: "fit-content" }}>
+          {isScanning && (
+            <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 12, fontSize: 13, color: "#3b82f6", background: "rgba(59, 130, 246, 0.1)", padding: "6px 12px", borderRadius: 8, width: "fit-content" }}>
               <RefreshCw size={14} className="animate-spin" />
-              <span>{files.filter((f) => f.status === "QUARANTINED").length} file(s) under inspection — refreshing...</span>
+              <span>{files.filter((f) => f.status === "SCANNING").length} file(s) under inspection — refreshing...</span>
             </div>
           )}
         </div>
