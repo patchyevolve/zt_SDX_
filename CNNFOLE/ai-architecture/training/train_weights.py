@@ -26,7 +26,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from cnn.cnn_engine import CNNLayer, TemporalPredictor
+from cnn.cnn_engine import CNNLayer, TemporalPredictor, LatentRollout
 
 
 N_CLASSES = 5
@@ -196,6 +196,45 @@ def train_predictor(predictor, benign_embeddings, lr=0.01, epochs=20):
     return loss_sum / max(n, 1)
 
 
+def train_rollout(rollout, benign_embeddings, lr=0.005, epochs=15, wd=1e-4):
+    """Train latent rollout on benign embedding pairs (z_t → z_{t+1})."""
+    X = np.array(benign_embeddings, dtype=np.float32)
+    n = X.shape[0]
+    if n < 2:
+        return
+    for epoch in range(epochs):
+        perm = np.random.RandomState(epoch + 3000).permutation(n)
+        X_s = X[perm]
+        loss_sum = 0.0
+        for i in range(0, n - 1, 64):
+            emb_t = X_s[i:i + 64]
+            emb_t1 = X_s[i + 1:i + 65]
+            B = emb_t.shape[0]
+            if B == 0 or emb_t.shape != emb_t1.shape:
+                continue
+            # Forward: predict residual delta
+            h = np.maximum(0, emb_t @ rollout.W1.T + rollout.b1)
+            delta = h @ rollout.W2.T + rollout.b2
+            pred = emb_t + delta
+            err = pred - emb_t1
+            loss = np.mean(err ** 2)
+            loss_sum += loss.item() * B
+            # Backward
+            d_pred = 2 * err / B
+            d_delta = d_pred
+            d_W2 = d_delta.T @ h + wd * rollout.W2
+            d_b2 = d_delta.sum(axis=0) + wd * rollout.b2
+            d_h = d_delta @ rollout.W2
+            d_h = d_h * (h > 0).astype(np.float32)
+            d_W1 = d_h.T @ emb_t + wd * rollout.W1
+            d_b1 = d_h.sum(axis=0) + wd * rollout.b1
+            rollout.W2 -= lr * d_W2
+            rollout.b2 -= lr * d_b2
+            rollout.W1 -= lr * d_W1
+            rollout.b1 -= lr * d_b1
+    return loss_sum / max(n, 1)
+
+
 def train(layers, ae_enc, ae_dec, csv_files, args):
     lr_base = args.lr
     batch_size = args.batch
@@ -351,11 +390,17 @@ def train(layers, ae_enc, ae_dec, csv_files, args):
             ploss = train_predictor(predictor, benign_emb, lr=0.01, epochs=10)
             print(f"Temporal predictor trained (final loss: {ploss:.6f})")
 
-    save_weights(layers, clf_W, clf_b, [ae_enc, ae_dec], predictor=predictor)
+    # Train latent rollout on benign embedding pairs
+    rollout = LatentRollout()
+    if benign_mask.any() and len(benign_emb) >= 2:
+        rloss = train_rollout(rollout, benign_emb, lr=0.005, epochs=15)
+        print(f"Latent rollout trained (final loss: {rloss:.6f})")
+
+    save_weights(layers, clf_W, clf_b, [ae_enc, ae_dec], predictor=predictor, rollout=rollout)
     print("Done.")
 
 
-def save_weights(layers, clf_W, clf_b, autoencoder_layers, output_dir=None, predictor=None):
+def save_weights(layers, clf_W, clf_b, autoencoder_layers, output_dir=None, predictor=None, rollout=None):
     if output_dir is None:
         output_dir = os.path.join(os.path.dirname(__file__), "..", "weights")
     os.makedirs(output_dir, exist_ok=True)
@@ -378,12 +423,20 @@ def save_weights(layers, clf_W, clf_b, autoencoder_layers, output_dir=None, pred
             W2=predictor.W2, b2=predictor.b2,
         )
 
+    if rollout is not None:
+        np.savez_compressed(
+            os.path.join(output_dir, "rollout.npz"),
+            W1=rollout.W1, b1=rollout.b1,
+            W2=rollout.W2, b2=rollout.b2,
+        )
+
     manifest = {
         "layers": [{"name": l.name, "in_dim": l.in_dim, "out_dim": l.out_dim} for l in layers],
         "classifier": {"n_classes": N_CLASSES},
         "autoencoder": [{"name": l.name, "in_dim": l.in_dim, "out_dim": l.out_dim}
                         for l in autoencoder_layers],
         "predictor": True,
+        "rollout": True,
     }
     with open(os.path.join(output_dir, "manifest.json"), "w") as f:
         json.dump(manifest, f, indent=2)

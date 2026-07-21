@@ -4826,3 +4826,8 @@
 {"timestamp": "2026-04-21T02:20:48.255104", "is_attack": true, "decision": "Escalate", "attack_class": "BruteForce/CredentialStuffing", "correct": true}
 {"timestamp": "2026-04-21T02:20:50.819803", "is_attack": true, "decision": "Escalate", "attack_class": "BruteForce/CredentialStuffing", "correct": true}
 {"timestamp": "2026-04-21T02:20:50.819803", "is_attack": true, "decision": "Escalate", "attack_class": "BruteForce/CredentialStuffing", "correct": true}
+{"timestamp": "2026-07-22T00:22:26.107340", "is_attack": true, "decision": "Block", "attack_class": "DoS/DDoS", "correct": true}
+{"timestamp": "2026-07-22T00:22:26.107852", "is_attack": false, "decision": "Ignore", "attack_class": "benign", "correct": true}
+{"timestamp": "2026-07-22T00:22:26.107919", "is_attack": true, "decision": "Ignore", "attack_class": "PortScan", "correct": false}
+{"timestamp": "2026-07-22T00:22:26.108040", "is_attack": false, "decision": "Block", "attack_class": "benign", "correct": false}
+{"timestamp": "2026-07-22T00:22:26.108131", "is_attack": true, "decision": "Log", "attack_class": "BruteForce", "correct": false}

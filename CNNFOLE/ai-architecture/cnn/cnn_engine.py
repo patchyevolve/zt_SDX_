@@ -211,6 +211,48 @@ class TemporalPredictor:
         return err
 
 
+class LatentRollout:
+    """
+    Residual MLP: 64→64(ReLU)→64.
+    Predicts delta from current embedding to next: z_{t+1} = z_t + delta(z_t).
+    Enables multi-step "what-if" rollouts of benign latent trajectories.
+    """
+    def __init__(self, seed: int = 888):
+        rng = random.Random(seed)
+        scale = math.sqrt(2.0 / 64.0)
+        self.W1 = np.array(
+            [[rng.gauss(0, scale) for _ in range(64)] for _ in range(64)],
+            dtype=np.float32,
+        )
+        self.b1 = np.zeros(64, dtype=np.float32)
+        self.W2 = np.array(
+            [[rng.gauss(0, scale) for _ in range(64)] for _ in range(64)],
+            dtype=np.float32,
+        )
+        self.b2 = np.zeros(64, dtype=np.float32)
+
+    def forward(self, emb: np.ndarray) -> np.ndarray:
+        h = np.maximum(0, emb @ self.W1.T + self.b1)
+        delta = h @ self.W2.T + self.b2
+        return emb + delta
+
+    def rollout_error(self, emb_t: np.ndarray, emb_t1: np.ndarray) -> float:
+        pred = self.forward(emb_t)
+        err = float(np.mean((pred - emb_t1) ** 2))
+        return err
+
+    def multi_step(self, emb_start: np.ndarray, steps: int) -> list:
+        z = emb_start.copy()
+        traj = [z.copy()]
+        for _ in range(steps):
+            h = np.maximum(0, z @ self.W1.T + self.b1)
+            raw_delta = h @ self.W2.T + self.b2
+            delta = np.tanh(raw_delta) * 0.1
+            z = z + delta
+            traj.append(z.copy())
+        return traj
+
+
 class CNNEngine:
     """
     L0 stage: per-source LocalAnalyzer + 3-layer CNN projection.
@@ -229,7 +271,9 @@ class CNNEngine:
         self.attack_cnn = AttackCNN()
         self.autoencoder = Autoencoder()
         self.temporal_predictor = TemporalPredictor()
+        self.rollout = LatentRollout()
         self._emb_history: dict = defaultdict(lambda: deque(maxlen=16))
+        self._rollout_buffer: dict = defaultdict(lambda: deque(maxlen=8))
         self._trained = False
         self._adapt_lr = adapt_lr
         self._adapt_threshold = adapt_threshold
@@ -272,6 +316,13 @@ class CNNEngine:
             self.temporal_predictor.b1 = data["b1"]
             self.temporal_predictor.W2 = data["W2"]
             self.temporal_predictor.b2 = data["b2"]
+        rollout_path = os.path.join(weights_dir, "rollout.npz")
+        if os.path.isfile(rollout_path):
+            data = np.load(rollout_path)
+            self.rollout.W1 = data["W1"]
+            self.rollout.b1 = data["b1"]
+            self.rollout.W2 = data["W2"]
+            self.rollout.b2 = data["b2"]
         self._trained = True
 
     def _raw_features(self, payload: dict) -> list:
@@ -315,14 +366,22 @@ class CNNEngine:
             pred_error = self.temporal_predictor.pred_error(prev_emb, np.array(x, dtype=np.float32))
         history.append(x)
 
+        # Latent rollout error: how well does the rollout model predict the next step?
+        rollout_buf = self._rollout_buffer[source]
+        rollout_error = 0.0
+        if len(rollout_buf) >= 1:
+            prev_z = np.array(rollout_buf[-1], dtype=np.float32)
+            rollout_error = self.rollout.rollout_error(prev_z, np.array(x, dtype=np.float32))
+        rollout_buf.append(x)
+
         if is_attack_prob > 0.5:
             atk_class, atk_probs = self.attack_cnn.forward(x)
             print(f"[CNN Engine] Gate=Attack ({is_attack_prob:.2f}) -> AttackCNN: {atk_class}")
         else:
             recon_error = self.autoencoder.forward(x)
-            print(f"[CNN Engine] Gate=Normal ({is_attack_prob:.2f}) -> AE err={recon_error:.4f} pred_err={pred_error:.4f}")
+            print(f"[CNN Engine] Gate=Normal ({is_attack_prob:.2f}) -> AE err={recon_error:.4f} pred_err={pred_error:.4f} rollout_err={rollout_error:.4f}")
 
-        anomaly_combined = min(1.0, 0.5 * local["anomaly_score"] + 0.3 * recon_error + 0.2 * pred_error)
+        anomaly_combined = min(1.0, 0.5 * local["anomaly_score"] + 0.25 * recon_error + 0.15 * pred_error + 0.10 * rollout_error)
 
         feature_event = {
             "type":           "cnn_features",
@@ -335,6 +394,7 @@ class CNNEngine:
             "atk_probs":      atk_probs,
             "recon_error":    recon_error,
             "pred_error":     round(pred_error, 6),
+            "rollout_error":  round(rollout_error, 6),
             "anomaly_combined": round(anomaly_combined, 4),
             # LocalState fields
             "anomaly_score":  local["anomaly_score"],
