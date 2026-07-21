@@ -1,12 +1,18 @@
 {
+  "CreateShareRequest": {
+    "file_id": "string",
+    "recipient_email": "string",
+    "expiry_hours": "number",
+    "max_downloads": "number",
+    "watermark": "boolean"
+  },
   "Share": {
     "id": "string",
     "file_id": "string",
-    "token": "string",
+    "share_token": "string",
     "recipient": "string",
     "expiry": "datetime",
-    "downloads_left": "number",
-    "device_lock": "boolean",
+    "max_downloads": "number",
     "watermark": "boolean",
     "status": "ACTIVE | EXPIRED | REVOKED | EXHAUSTED"
   }

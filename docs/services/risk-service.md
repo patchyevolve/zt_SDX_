@@ -1,57 +1,103 @@
-# Risk Service: Adaptive Security Intelligence Report
+# Risk Service: Adaptive Security Scoring
 
 ## 1. Overview
-The **Risk Service** is the analytical core of the ZT-SDX platform. It transforms raw security events into actionable intelligence by computing real-time risk scores for every identity in the system. This service is the "brain" that enables adaptive security, allowing the system to respond to threats at machine speed.
+The **Risk Service** computes real-time risk scores (0–100) for every identity in the system based on their behavior. These scores drive adaptive security decisions: MFA step-up at moderate risk, action denial at high risk, and account lock at critical risk.
 
-## 2. Theoretical Framework: Hybrid Risk Modeling
-ZT-SDX employs a hybrid approach to risk scoring, combining **Deterministic Rules** with **Probabilistic Machine Learning**.
+## 2. Scoring Architecture
 
-### 2.1 Deterministic Rule Engine (Heuristics)
-The rule engine applies expert-defined security policies to specific events. This provides immediate protection against known attack patterns.
-- **Additive Scoring**: Points are added for suspicious actions (e.g., `failed_logins`, `impossible_travel`).
-- **Explainability**: Each point addition is linked to a specific rule ID, allowing for clear forensic explanations.
-- **Low Latency**: Heuristic checks are extremely fast (<5ms), ensuring no impact on user experience.
+The risk score is a weighted composite of two independent evaluation stages:
 
-### 2.2 Probabilistic ML Engine (Anomaly Detection)
-The ML engine identifies "unknown unknowns" by learning the unique behavioral baseline of every user.
-- **Algorithm**: Uses **Isolation Forests** and **Autoencoders** to detect statistical outliers in user behavior.
-- **Feature Engineering**:
-  - `time_of_day_anomaly`: Login at 3 AM for a 9-to-5 worker.
-  - `frequency_anomaly`: 100 file downloads in 10 minutes (vs. a baseline of 5).
-  - `resource_anomaly`: Accessing a `SECRET` server for the first time.
-- **Learning**: The models are retrained periodically via the **Worker Service**, allowing the system to adapt to evolving user roles and business processes.
+```
+final_score = rule_score × 0.6 + anomaly_score × 0.4
+```
 
-## 3. The Scoring Pipeline
-The risk score (0-100) is calculated through a multi-stage pipeline:
+### 2.1 Rule Engine (60% weight)
 
-1. **Event Ingestion**: Receives events from Gateway, Auth, and File services.
-2. **Feature Extraction**: Aggregates events into time-windowed feature vectors (e.g., `last_1h_activity`).
-3. **Parallel Scoring**:
-   - **Rule Engine**: Calculates `Rule_Score`.
-   - **ML Engine**: Calculates `ML_Anomaly_Score`.
-4. **Weighted Fusion**:
-   - `Final_Score = (W_rule * Rule_Score) + (W_ml * ML_Anomaly_Score)`
-   - Default weights: `W_rule = 0.7`, `W_ml = 0.3`. This ensures that deterministic security rules take precedence while behavioral anomalies provide nuance.
-5. **Decay Function**: Risk scores naturally decay over time (EMA - Exponential Moving Average) if no new suspicious events occur, allowing users to return to a "trusted" state.
+14 deterministic rules scored additively, capped at 100:
 
-## 4. Key Risk Indicators (KRIs)
-| Category | Event Type | Risk Impact | Rationale |
-|----------|------------|-------------|-----------|
-| **Auth** | `LOGIN_FAILED` | +15-40 | Detects brute-force and credential stuffing. |
-| **Auth** | `NEW_DEVICE` | +20 | Indicates potential account takeover. |
-| **Geo**  | `IMP_TRAVEL` | +35 | Login from two distant locations in a short time. |
-| **Data** | `BULK_DOWNLOAD`| +35 | Detects data exfiltration attempts. |
-| **Access**| `POLICY_DENY` | +15-30 | Detects lateral movement and privilege probing. |
+| Category | Rule | Threshold | Points |
+|----------|------|-----------|--------|
+| Auth | new_device | new_device == 1 | +20 |
+| Auth | failed_logins_light | 3–4 failed_logins_1h | +15 |
+| Auth | failed_logins_medium | 5–9 failed_logins_1h | +25 |
+| Auth | failed_logins_heavy | 10+ failed_logins_1h | +40 |
+| Auth | geo_distance_far | >= 1000 km | +20 |
+| Auth | impossible_travel | >= 5000 km | +35 |
+| Device | low_trust_device | device_trust < 60 | +10 |
+| Device | very_low_trust_device | device_trust < 30 | +20 |
+| File | file_activity | rapid_download_count >= 1 | +5 |
+| File | rapid_download_light | 5–9 rapid_download_count | +15 |
+| File | rapid_download_heavy | 10+ rapid_download_count | +35 |
+| File | secret_file_access | 1–2 secret_file_accesses | +10 |
+| File | secret_file_access_high | 3+ secret_file_accesses | +25 |
+| Policy | policy_deny | 1–2 denied_attempts | +15 |
+| Policy | policy_deny_repeated | 3+ denied_attempts | +30 |
 
-## 5. Implementation & Integration
-- **PostgreSQL**: Stores the `RiskProfile` (current score) and `RiskEvent` (history) for auditability.
-- **MinIO**: Acts as the Model Registry, storing serialized PyTorch/Scikit-learn models for consistent inference across service restarts.
-- **Inter-Service Communication**:
-  - **Gateway API**: Calls Risk Service for every sensitive action.
-  - **Alert Service**: Receives notifications when a user hits a critical threshold (e.g., >80).
-  - **Worker Service**: Triggers background training tasks.
+Rules are evaluated sequentially. Multiple rules can fire for the same event. Each fired rule is recorded in the response for explainability.
 
-## 6. Future Enhancements
-- **Peer Group Analysis**: Comparing a user's behavior to their department's average to detect compromised accounts more accurately.
-- **Graph-Based Correlation**: Linking disparate events across different users/IPs to identify coordinated multi-stage attacks.
-- **Active Feedback Loop**: Allowing security analysts to "confirm" or "dismiss" alerts, providing labeled data for supervised ML model improvement.
+### 2.2 Statistical Anomaly Detection (40% weight)
+
+An IsolationForest model is trained on 8-dimensional feature vectors:
+
+| Feature | Description |
+|---------|-------------|
+| failed_logins_1h | Login failures in the last hour |
+| failed_logins_24h | Login failures in the last 24 hours |
+| new_device | Binary flag: first-seen device |
+| geo_distance_km | Distance from last known location |
+| rapid_download_count | File operations in current window |
+| secret_file_accesses | Access count for SECRET files |
+| denied_attempts | Policy denial count |
+| device_trust | 0–100 score from fingerprint data |
+
+The model learns the distribution of normal behavior from historical data. Samples deviating from the learned distribution receive higher anomaly scores, normalized to 0–100.
+
+### 2.3 Score Mapping
+
+| Range | Level | Recommended Action |
+|-------|-------|--------------------|
+| 0–20 | LOW | ALLOW |
+| 21–45 | MEDIUM | LOG |
+| 46–70 | HIGH | MFA_REQUIRED |
+| 71–100 | CRITICAL | DENY |
+
+## 3. Feature Pipeline
+
+### Event Processing
+When a telemetry event arrives via `POST /risk/score`:
+
+1. **Load current state**: Feature vector loaded from Redis (hot cache) or PostgreSQL (cold store)
+2. **Apply event**: Counters incremented based on event type (login failures, file operations, policy denials, device trust modifiers for VPN/TOR/VM/rooted/new fingerprint)
+3. **Persist counters**: Increments applied atomically via Redis HINCRBY with TTL
+4. **Score**: Vector passed through rule engine + anomaly detector
+5. **Store**: Event recorded in `risk_events` table, risk profile upserted in `risk_profiles` table, feature snapshot saved to `risk_features` table
+6. **Sync**: Updated risk score pushed to auth-service's user record
+
+### Feature Store
+Two-layer storage:
+- **Redis**: Current state and counters with 1-hour TTL (`features:{user_id}`, `features:{user_id}:counters`)
+- **PostgreSQL**: Historical snapshots in `risk_features` table for model training
+
+## 4. Model Training
+
+### Training Pipeline
+- **Trigger**: Manual (`POST /risk/train`) or automatic (background task every 5 minutes)
+- **Minimum samples**: 100 feature vectors required before training starts
+- **Algorithm**: `sklearn.ensemble.IsolationForest(n_estimators=100, contamination=0.05)`
+- **Output**: Pickled model uploaded to MinIO with versioned key (`models/isolation_forest_v{N}.pkl`)
+- **Hot-reload**: Model loaded into the live scorer without service restart
+
+### Versioning
+- Each training run increments a version counter (Redis `ml:model_version`)
+- On startup, the latest version is loaded from MinIO
+- Version tracking enables rollback and audit of which model generated each score
+
+## 5. Integration Points
+
+| Consumer | How It Uses Risk Scores |
+|----------|------------------------|
+| gateway-api | Fetches risk score via `POST /risk/score` on upload/download; embeds in JWT during login |
+| auth-service | Receives synced score via `PATCH /auth/users/{id}/risk-score`; stored in User.risk_score column |
+| worker-service | Sends `FILE_UPLOAD` events; uses returned score + DLP result for file disposition |
+| alert-service | Receives alerts when risk thresholds are breached (anomaly detector) |
+| frontend | Displays risk profiles in admin dashboard (Accounts tab + Risk Center tab) |

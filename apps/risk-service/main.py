@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 
@@ -10,6 +11,31 @@ from app.core.db import engine, Base
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+
+_TRAIN_INTERVAL_SECONDS = 300
+
+
+async def _periodic_training():
+    """Background task that periodically checks if model training should run."""
+    while True:
+        try:
+            await asyncio.sleep(_TRAIN_INTERVAL_SECONDS)
+            from app.core.db import SessionLocal
+            from app.training.trainer import ModelTrainer
+            from app.scoring.ml_model import ml_model
+            db = SessionLocal()
+            trainer = ModelTrainer(db)
+            result = trainer.train()
+            db.close()
+            if result["status"] == "success":
+                logger.info(f"Periodic training completed: v{result['version']} ({result['samples_used']} samples)")
+            elif result["status"] == "skipped":
+                logger.debug(f"Periodic training skipped: {result['reason']}")
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.warning(f"Periodic training check failed: {exc}")
 
 
 @asynccontextmanager
@@ -35,8 +61,13 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         logger.warning(f"Could not load ML model on startup (will use rules only): {exc}")
 
+    # Start periodic training in the background
+    train_task = asyncio.create_task(_periodic_training())
+    logger.info(f"Periodic training started (interval={_TRAIN_INTERVAL_SECONDS}s)")
+
     yield
 
+    train_task.cancel()
     logger.info("Shutting down risk-service")
 
 

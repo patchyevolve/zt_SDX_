@@ -1,5 +1,7 @@
-from fastapi import APIRouter, Depends, File as UploadFileType, HTTPException, Request, UploadFile
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+import json
+import os
+
+from fastapi import APIRouter, Depends, File as UploadFileType, HTTPException, Request, Response, UploadFile
 from pydantic import BaseModel
 
 from app.api.schemas import (
@@ -15,15 +17,43 @@ from app.api.schemas import (
 from app.clients import alert_client, audit_client, auth_client, file_client, org_client, policy_client, risk_client
 from app.clients.queue_client import enqueue
 from app.security.rate_limit import check_rate_limit
-from app.security.roles import require_min_privilege, require_roles
+from app.security.roles import get_token, require_min_privilege, require_roles
 
 router = APIRouter(tags=["gateway"])
 
-bearer = HTTPBearer()
+ACCESS_TOKEN_MAX_AGE = 900      # 15 min — matches JWT expiry
+REFRESH_TOKEN_MAX_AGE = 28800   # 8 hr — matches refresh TTL
 
 
-def get_token(credentials: HTTPAuthorizationCredentials = Depends(bearer)) -> str:
-    return credentials.credentials
+def _set_auth_cookies(response: Response, data: dict):
+    """Set HttpOnly cookies from login/refresh response data."""
+    secure = os.getenv("COOKIE_SECURE", "false").lower() == "true"
+    if data.get("access_token"):
+        response.set_cookie(
+            key="access_token",
+            value=data["access_token"],
+            httponly=True,
+            secure=secure,
+            samesite="lax",
+            max_age=ACCESS_TOKEN_MAX_AGE,
+            path="/",
+        )
+    if data.get("refresh_token"):
+        response.set_cookie(
+            key="refresh_token",
+            value=data["refresh_token"],
+            httponly=True,
+            secure=secure,
+            samesite="lax",
+            max_age=REFRESH_TOKEN_MAX_AGE,
+            path="/api/refresh",
+        )
+
+
+def _clear_auth_cookies(response: Response):
+    """Clear auth cookies on logout."""
+    for key, path in (("access_token", "/"), ("refresh_token", "/api/refresh")):
+        response.delete_cookie(key=key, path=path)
 
 
 # ─── Auth ─────────────────────────────────────────────────────────────────────
@@ -32,31 +62,68 @@ def get_token(credentials: HTTPAuthorizationCredentials = Depends(bearer)) -> st
 async def login(request: Request, body: LoginRequest):
     # Rate limit: 30 login attempts per minute per IP (dev-friendly)
     check_rate_limit(request, key_prefix="login", limit=30, window=60)
-    return await auth_client.login(
+    data = await auth_client.login(
         email=body.email,
         password=body.password,
         device_fingerprint=body.device_fingerprint,
     )
+    response = Response(
+        content=json.dumps(data),
+        media_type="application/json",
+    )
+    _set_auth_cookies(response, data)
+    return response
 
 
 @router.post("/verify-otp", summary="Verify MFA OTP")
 async def verify_otp(request: Request, body: VerifyOtpRequest):
     # Rate limit: 5 OTP attempts per minute per IP
     check_rate_limit(request, key_prefix="otp", limit=5, window=60)
-    return await auth_client.verify_otp(
+    data = await auth_client.verify_otp(
         challenge_id=body.challenge_id,
         otp=body.otp,
     )
+    response = Response(
+        content=json.dumps(data),
+        media_type="application/json",
+    )
+    _set_auth_cookies(response, data)
+    return response
 
 
 @router.post("/logout", summary="Logout — revoke session")
-async def logout(token: str = Depends(get_token)):
-    return await auth_client.logout(token=token)
+async def logout(request: Request):
+    """Logout works without a valid access token.
+    
+    Reads the refresh_token cookie to revoke the session on the auth service.
+    Always clears cookies — safe to call with expired tokens.
+    """
+    refresh_token_str = request.cookies.get("refresh_token")
+    if refresh_token_str:
+        try:
+            await auth_client.revoke_refresh_token(refresh_token=refresh_token_str)
+        except Exception:
+            pass
+    response = Response(
+        content=json.dumps({"message": "Logged out"}),
+        media_type="application/json",
+    )
+    _clear_auth_cookies(response)
+    return response
 
 
 @router.post("/refresh", summary="Rotate access token using refresh token")
-async def refresh_token(body: RefreshRequest):
-    return await auth_client.refresh_token(refresh_token=body.refresh_token)
+async def refresh_token(request: Request):
+    refresh_token_str = request.cookies.get("refresh_token")
+    if not refresh_token_str:
+        raise HTTPException(status_code=401, detail="No refresh token")
+    data = await auth_client.refresh_token(refresh_token=refresh_token_str)
+    response = Response(
+        content=json.dumps(data),
+        media_type="application/json",
+    )
+    _set_auth_cookies(response, data)
+    return response
 
 
 @router.get("/me", summary="Get current user profile")
@@ -105,22 +172,16 @@ async def register_admin(body: RegisterRequest, request: Request):
     """
     First-time setup endpoint. Creates a SUPER_ADMIN account.
     No auth required — intended for initial platform setup only.
+    After the first SUPER_ADMIN is created, the auth-service rejects further
+    unauthenticated registrations.
     """
     check_rate_limit(request, key_prefix="register", limit=5, window=60)
-    async with __import__("httpx").AsyncClient() as client:
-        from app.clients.config import AUTH_URL
-        response = await client.post(
-            f"{AUTH_URL}/auth/register",
-            params={
-                "email": body.email,
-                "password": body.password,
-                "role": body.role,
-                "department": body.department,
-            },
-        )
-    if response.status_code >= 400:
-        raise HTTPException(status_code=response.status_code, detail=response.json().get("detail", "Registration failed"))
-    return response.json()
+    return await auth_client.register(
+        email=body.email,
+        password=body.password,
+        role=body.role,
+        department=body.department,
+    )
 
 
 @router.post("/policy/seed", summary="Seed default policies (run once after setup)")
@@ -430,6 +491,8 @@ async def get_risk_alerts(
 async def get_audit_events(
     limit: int = 100,
     offset: int = 0,
+    action: str | None = None,
+    search: str | None = None,
     token: str = Depends(get_token),
     user: dict = Depends(require_roles(["SUPER_ADMIN", "SECURITY_ADMIN", "AUDITOR"])),
 ):
@@ -437,6 +500,8 @@ async def get_audit_events(
     Returns audit events scoped to the current admin's organization.
     Re-fetches user from auth-service to get the latest org_id (JWT may be stale).
     If no org_id found, returns empty list — never leaks other orgs' events.
+    action: filter by action type
+    search: case-insensitive search across actor, action, resource, ip, result
     """
     # Always re-fetch to get latest org_id — JWT may be stale if org was just created
     fresh_user = await auth_client.me(token)
@@ -468,7 +533,7 @@ async def get_audit_events(
     if not actor_ids:
         return []  # No users found, return empty rather than all events
 
-    return await audit_client.list_events(limit=limit, offset=offset, actor_ids=actor_ids)
+    return await audit_client.list_events(limit=limit, offset=offset, actor_ids=actor_ids, action=action, search=search)
 
 
 @router.get("/audit/verify", summary="Verify audit chain integrity")
@@ -623,6 +688,25 @@ async def list_shares(token: str = Depends(get_token)):
             params={"owner_id": user["id"]},
         )
     return response.json()
+
+
+@router.delete("/shares/{share_id}", summary="Revoke a share link")
+async def revoke_share(
+    share_id: str,
+    request: Request,
+    user: dict = Depends(require_roles(["SUPER_ADMIN", "SECURITY_ADMIN"])),
+):
+    """Revoke an active share link. Only SUPER_ADMIN and SECURITY_ADMIN can do this."""
+    result = await file_client.revoke_share(share_id=share_id)
+    # Log the revocation
+    await audit_client.log(
+        actor=user["id"],
+        action="SHARE_REVOKED",
+        resource=share_id,
+        ip=request.client.host if request.client else "gateway",
+        result="SUCCESS",
+    )
+    return result
 
 
 # ─── Risk profiles (admin) ────────────────────────────────────────────────────

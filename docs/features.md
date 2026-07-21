@@ -1,68 +1,72 @@
-# ZT-SDX: Current Capabilities & Implementation Report
+# ZT-SDX: Current Capabilities & Implementation
 
-## 1. Executive Overview
-The **Zero Trust Secure Data Exchange (ZT-SDX)** platform is a feature-complete security ecosystem designed to provide high-assurance data management. This report outlines the current functional capabilities implemented across the microservices architecture, categorized by security domain.
+## 1. Identity & Access Management
 
-## 2. Identity & Access Management (IAM)
-### 2.1 Multi-Tenant Governance
-- **Tenant Isolation**: Strict logical isolation of data, users, and organizations at the database and storage layers.
-- **Hierarchical Structuring**: Native support for Organizations, Departments, and Roles, allowing for complex enterprise modeling.
+### Multi-Tenant Governance
+- **Tenant Isolation**: Logical isolation of data, users, and organizations at the database and storage layers.
+- **Hierarchical Structuring**: Organizations, Departments, and Roles for enterprise modeling.
 
-### 2.2 Advanced Authentication Handshake
-- **Argon2 Secure Hashing**: Industry-leading password protection.
-- **Contextual MFA**: Time-based OTP (TOTP) generation and verification, with support for "Step-up" triggers based on real-time risk.
-- **Device Fingerprinting**: Tracking and trust-modeling of user hardware to detect credential theft and session hijacking.
+### Authentication
+- **Argon2id Hashing**: Password protection using Argon2id.
+- **Contextual MFA**: Time-based OTP (TOTP) with step-up triggers based on real-time risk score.
+- **Device Fingerprinting**: Hardware tracking and trust scoring for credential theft detection.
 
-### 2.3 Automated User Lifecycle
+### User Lifecycle
 - **Secure Provisioning**: Admin-initiated onboarding with one-time activation codes.
-- **Instant Revocation**: Global session termination and account suspension capabilities.
+- **Instant Revocation**: Global session termination and account suspension.
 
-## 3. Zero Trust Defense-in-Depth
-### 3.1 Adaptive Risk Scoring Engine
-- **Hybrid Modeling**: Integration of heuristic security rules and ML-based anomaly detection (Isolation Forest).
-- **Behavioral Baselines**: Continuous learning of user activity patterns to identify deviations.
-- **Risk-Embedded Tokens**: Injection of live risk scores into JWT payloads for distributed, stateless policy enforcement.
+## 2. Zero Trust Defense
 
-### 3.2 AI-Powered Intrusion Detection (CNNFOLE)
-- **Multi-Layer Neural Pipeline**: 
-    - **CNN**: Spatial packet analysis for malformed data.
-    - **RNN/SSM**: Temporal sequence modeling for long-range threat detection.
-    - **Hierarchical Correlation**: Global network health monitoring across multiple timescales.
-- **Real-time Mitigation**: Automated blocking of critical threats (DoS, C2, Brute Force) at the Gateway level.
+### Risk Scoring Engine
+- **Hybrid approach**: 14 deterministic security rules (60% weight) + IsolationForest statistical anomaly detection (40% weight).
+- **Feature tracking**: 8-dimensional feature vector per user (login frequency, geographic distance, download velocity, device trust, etc.).
+- **Risk-embedded tokens**: Live risk scores injected into JWT payloads for stateless policy enforcement downstream.
 
-### 3.3 Dynamic Policy Enforcement
-- **PDP/PEP Architecture**: Decoupled Policy Decision Point (Service) and Policy Enforcement Point (Gateway).
-- **Risk-Adaptive Policies**: Access decisions that fluctuate based on the user's current threat level.
-- **Default Deny**: A robust security posture where all access must be explicitly granted.
+### Intrusion Detection (CNNFOLE)
+- **Deterministic signatures**: Regex-based SQLi, XSS, path traversal, command injection detection.
+- **CNN-based traffic analysis**: Convolutional layers extract spatial features from request metadata and packet headers.
+- **Temporal sequence analysis**: Recurrent networks and state-space models detect patterns across time windows.
+- **Hierarchical correlation**: Multi-timescale monitoring (1s to 10min) to identify coordinated campaigns.
+- **Real-time response**: CRITICAL detections trigger automatic BLOCK at the Gateway.
 
-## 4. Secure Data Management
-### 4.1 Encrypted Storage Lifecycle
-- **AES-256-GCM Encryption**: High-performance, authenticated encryption for all data at rest.
-- **MinIO S3 Integration**: Scalable, durable, and isolated object storage.
-- **Sensitivity Labeling**: Granular classification from `PUBLIC` to `SECRET`.
+### Policy Enforcement
+- **PDP/PEP architecture**: Policy Decision Point (policy-service) separated from Policy Enforcement Point (gateway-api).
+- **Risk-adaptive policies**: Access decisions factor in the user's current risk score, clearance level, and device trust.
+- **Default deny**: All access must be explicitly granted by a matching policy rule.
 
-### 4.2 Collaboration & Sharing
-- **Secure Link Generation**: Signed, time-limited URLs for internal and external collaboration.
-- **Granular Revocation**: The ability to instantly expire or delete sharing permissions.
+## 3. Data Security
 
-### 4.3 Automated Security Scanning
-- **Malware Detection**: Asynchronous background scanning of all uploads.
-- **Data Loss Prevention (DLP)**: Automated PII (Credit Cards, SSNs) detection and quarantine logic.
+### Encryption
+- **AES-256-GCM**: Per-file authenticated encryption.
+- **Key hierarchy**: Unique 32-byte DEK per file, wrapped with a system-level KEK.
+- **Chunked mode**: Files >= 4MB split into independently encrypted chunks for streaming.
+- **Integrity verification**: SHA-256 hash computed at upload and verified at download.
 
-## 5. Visibility, Compliance & Forensics
-### 5.1 Immutable Audit Trail
-- **Cryptographic Chaining**: A blockchain-inspired log structure that ensures data integrity.
-- **Integrity Verification**: Automated tools to detect and alert on any tampering with the audit history.
+### Secure Sharing
+- **Cryptographic links**: Random 32-byte tokens, SHA-256 stored, with configurable expiry and download limits.
+- **Instant revocation**: Share links can be deleted; subsequent download requests return 404.
 
-### 5.2 Centralized Incident Response
-- **Alert Aggregation**: A unified view of all security signals (IDS, Risk, Scanner).
-- **Lifecycle Tracking**: Full management of security incidents from "Open" to "Resolved" with mandatory resolution notes.
+### Background Scanning
+- **DLP inspection**: Asynchronous content scanning for PAN, Aadhaar, SSN, API keys, passwords, and code secrets.
+- **Risk-scored disposition**: File status set to ACTIVE or QUARANTINED based on combined DLP + risk assessment.
 
-### 5.3 Forensic Dashboard
-- **Real-time Visualization**: Intuitive React-based UI for monitoring system health and threat levels.
-- **Detailed Reporting**: Exportable audit logs and security summaries for regulatory compliance.
+## 4. Audit & Compliance
 
-## 6. Infrastructure & Operations
-- **Microservices Orchestration**: Fully containerized environment using Docker Compose.
-- **Resilient Middleware**: High-performance, asynchronous Gateway and Task Queue (Redis).
-- **Scalable Persistence**: Optimized PostgreSQL schemas for high-concurrency metadata management.
+### Immutable Audit Trail
+- **Hash chaining**: Each entry stores `SHA256(prev_hash || actor || action || resource || ip || result)`.
+- **Integrity verification**: Endpoint recomputes the chain and reports the first broken link.
+
+### Alert Management
+- **Severity-graded alerts**: All security signals (IDS, risk threshold breach, DLP match) collected in a unified view.
+- **Full context**: Each alert includes type, severity, score delta, actor, and description.
+
+### Frontend Dashboard
+- **Role-gated navigation**: SUPER_ADMIN, SECURITY_ADMIN, AUDITOR roles have access to admin panels.
+- **Live views**: Risk profiles, audit chain with pagination, alert list with severity filters, file browser with upload/download/share.
+
+## 5. Infrastructure
+
+- **Containerized microservices**: Docker Compose orchestration with 10 service containers.
+- **Async processing**: Redis task queue for background DLP scanning with at-least-once delivery semantics.
+- **Stateless design**: All services (except worker) are horizontally scalable behind the Gateway.
+- **Internal network isolation**: Only Gateway, Frontend, Postgres, Redis, and MinIO expose ports externally.

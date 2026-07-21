@@ -51,17 +51,33 @@ def create_log(
     return log
 
 
-def list_logs(db: Session, limit: int = 100, offset: int = 0, actor_ids: list = None):
+def _build_query(db: Session, actor_ids: list = None, action: str = None, search: str = None):
     query = db.query(AuditLog)
     if actor_ids:
         query = query.filter(AuditLog.actor.in_(actor_ids))
-    return (
-        query
-        .order_by(AuditLog.created_at.desc())
-        .offset(offset)
-        .limit(limit)
-        .all()
-    )
+    if action:
+        query = query.filter(AuditLog.action == action)
+    if search:
+        pattern = f"%{search}%"
+        query = query.filter(
+            AuditLog.actor.ilike(pattern)
+            | AuditLog.action.ilike(pattern)
+            | AuditLog.resource.ilike(pattern)
+            | AuditLog.ip.ilike(pattern)
+            | AuditLog.result.ilike(pattern)
+        )
+    return query
+
+
+def list_logs(db: Session, limit: int = 100, offset: int = 0, actor_ids: list = None, action: str = None, search: str = None):
+    q = _build_query(db, actor_ids=actor_ids, action=action, search=search)
+    return q.order_by(AuditLog.created_at.desc()).offset(offset).limit(limit).all()
+
+
+def count_logs(db: Session, actor_ids: list = None, action: str = None, search: str = None):
+    from sqlalchemy import func
+    q = _build_query(db, actor_ids=actor_ids, action=action, search=search)
+    return q.with_entities(func.count(AuditLog.id)).scalar() or 0
 
 
 def verify_chain(db: Session):

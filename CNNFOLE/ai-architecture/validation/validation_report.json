@@ -1,0 +1,75 @@
+{
+  "session_start": "2026-04-21T01:28:43.831717",
+  "total_events": 1640,
+  "true_positives": 470,
+  "true_negatives": 0,
+  "false_positives": 0,
+  "false_negatives": 1170,
+  "by_class": {
+    "EncryptedC2/Exfiltration": {
+      "tp": 18,
+      "tn": 0,
+      "fp": 0,
+      "fn": 48
+    },
+    "DNSTunnel": {
+      "tp": 10,
+      "tn": 0,
+      "fp": 0,
+      "fn": 0
+    },
+    "DoS/DDoS": {
+      "tp": 33,
+      "tn": 0,
+      "fp": 0,
+      "fn": 102
+    },
+    "PortScan": {
+      "tp": 396,
+      "tn": 0,
+      "fp": 0,
+      "fn": 784
+    },
+    "LateralMovement/Persistence": {
+      "tp": 5,
+      "tn": 0,
+      "fp": 0,
+      "fn": 8
+    },
+    "BruteForce/CredentialStuffing": {
+      "tp": 8,
+      "tn": 0,
+      "fp": 0,
+      "fn": 228
+    }
+  },
+  "by_decision": {
+    "Block": {
+      "correct": 86,
+      "incorrect": 0
+    },
+    "Log": {
+      "correct": 0,
+      "incorrect": 1042
+    },
+    "Alert": {
+      "correct": 8,
+      "incorrect": 0
+    },
+    "Escalate": {
+      "correct": 376,
+      "incorrect": 0
+    },
+    "Ignore": {
+      "correct": 0,
+      "incorrect": 128
+    }
+  },
+  "accuracy": 0.2866,
+  "precision": 1.0,
+  "recall": 0.2866,
+  "f1_score": 0.4455,
+  "fpr": 0,
+  "fnr": 0.7134,
+  "session_end": "2026-04-21T01:46:45.824632"
+}

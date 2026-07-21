@@ -5,6 +5,33 @@ import { login, verifyOtp, register, activate } from "../api/auth";
 import { Eye, EyeOff, Shield, Building2, UserPlus } from "lucide-react";
 import api from "../api/client";
 
+// ── Static style objects (created once, zero allocations per render) ──────
+const S = {
+  page: { minHeight: "100vh", background: "#0f172a", display: "flex", alignItems: "center", justifyContent: "center", padding: 16 },
+  card: { background: "#1e293b", borderRadius: 16, padding: 36, width: "100%", maxWidth: 460, border: "1px solid #334155" },
+  logoWrap: { textAlign: "center", marginBottom: 28 },
+  logoIconBox: { display: "flex", justifyContent: "center", marginBottom: 10 },
+  logoIcon: { background: "#1d3a5f", borderRadius: 12, padding: 12 },
+  h1: { fontSize: 22, fontWeight: 700, color: "#f1f5f9", margin: 0 },
+  subtitle: { color: "#64748b", fontSize: 13, marginTop: 4, marginBottom: 0 },
+  tabBar: { display: "flex", gap: 4, background: "#0f172a", padding: 4, borderRadius: 10, marginBottom: 24, border: "1px solid #334155" },
+  errorBar: { background: "#450a0a", border: "1px solid #ef4444", borderRadius: 8, padding: "10px 14px", color: "#fca5a5", fontSize: 13, marginBottom: 18 },
+  successBar: { background: "#0f2a1a", border: "1px solid #16a34a", borderRadius: 8, padding: "10px 14px", color: "#86efac", fontSize: 13, marginBottom: 18 },
+  riskHolder: { minHeight: 52 },
+  mfaBanner: { background: "#0f2a1a", border: "1px solid #16a34a", borderRadius: 8, padding: "10px 14px", color: "#86efac", fontSize: 13, marginBottom: 18 },
+  mfaHint: { fontSize: 11, color: "#4ade80", marginTop: 3 },
+  backBtn: { width: "100%", marginTop: 8, padding: "10px", background: "none", border: "1px solid #334155", borderRadius: 8, color: "#94a3b8", fontSize: 14, cursor: "pointer" },
+  infoBox: { background: "#1d3a5f", border: "1px solid #3b82f6", borderRadius: 8, padding: "10px 14px", fontSize: 12, color: "#93c5fd", marginBottom: 18 },
+  sectionLabel: { fontSize: 12, fontWeight: 700, color: "#64748b", marginBottom: 10, textTransform: "uppercase", letterSpacing: 1 },
+  sectionLabelGap: { fontSize: 12, fontWeight: 700, color: "#64748b", margin: "16px 0 10px", textTransform: "uppercase", letterSpacing: 1 },
+  fieldWrap: { marginBottom: 14 },
+  fieldLabel: { display: "block", fontSize: 13, color: "#94a3b8", marginBottom: 6 },
+  pwWrap: { position: "relative" },
+  eyeBtn: { position: "absolute", right: 12, top: "50%", transform: "translateY(-50%)", background: "none", border: "none", color: "#64748b", cursor: "pointer", padding: 0 },
+  bottomText: { textAlign: "center", fontSize: 12, color: "#475569", marginTop: 16, lineHeight: 1.6 },
+  link: { color: "#3b82f6", cursor: "pointer" },
+};
+
 const inputStyle = {
   width: "100%", padding: "10px 14px", background: "#0f172a",
   border: "1px solid #334155", borderRadius: 8, color: "#f1f5f9",
@@ -71,8 +98,6 @@ export default function Login() {
         }
         signIn(
           { ...data.user, risk_score: data.risk_score, risk_level: data.risk_level },
-          data.access_token,
-          data.refresh_token
         );
         setTimeout(() => navigate("/dashboard"), 600);
       }
@@ -91,8 +116,13 @@ export default function Login() {
     setLoading(true);
     try {
       const { data } = await verifyOtp(challengeId, otpCode);
-      signIn(data.user, data.access_token, data.refresh_token);
-      navigate("/dashboard");
+      if (data.risk_score !== undefined) {
+        setLoginRisk({ risk_score: data.risk_score, risk_level: data.risk_level || "LOW" });
+      }
+      signIn(
+        { ...data.user, risk_score: data.risk_score, risk_level: data.risk_level },
+      );
+      setTimeout(() => navigate("/dashboard"), 600);
     } catch (err) {
       const detail = err.response?.data?.detail;
       setError(typeof detail === "string" ? detail : "Invalid OTP");
@@ -108,39 +138,42 @@ export default function Login() {
     if (regPassword !== regConfirm) { setError("Passwords do not match"); return; }
     if (regPassword.length < 8) { setError("Password must be at least 8 characters"); return; }
     setLoading(true);
+
+    // 1. Register SUPER_ADMIN
     try {
-      // 1. Register SUPER_ADMIN
       await register(regEmail, regPassword, "SUPER_ADMIN", "security");
-
-      // 2. Login to get tokens
-      const { data: loginData } = await login(regEmail, regPassword);
-      const accessToken = loginData.access_token;
-      const refreshTok = loginData.refresh_token;
-
-      // 3. Store tokens so api client can use them for subsequent calls
-      localStorage.setItem("access_token", accessToken);
-      if (refreshTok) localStorage.setItem("refresh_token", refreshTok);
-
-      // 4. Create org if name + domain provided
-      if (regOrg && regDomain) {
-        await api.post("/orgs", { name: regOrg, domain: regDomain, country: "IN" }).catch(() => {});
-      }
-
-      // 5. Seed default policies (idempotent)
-      await api.post("/policy/seed").catch(() => {});
-
-      signIn(
-        { ...loginData.user, risk_score: loginData.risk_score ?? 0, risk_level: loginData.risk_level ?? "LOW" },
-        accessToken,
-        refreshTok
-      );
-      navigate("/dashboard");
     } catch (err) {
       const detail = err.response?.data?.detail;
       setError(typeof detail === "string" ? detail : JSON.stringify(detail) || "Registration failed");
-    } finally {
       setLoading(false);
+      return;
     }
+
+    // 2. Login to get tokens
+    let loginData;
+    try {
+      const { data } = await login(regEmail, regPassword);
+      loginData = data;
+    } catch (err) {
+      setError("Account created! Please sign in.");
+      setTab("login");
+      setLoading(false);
+      return;
+    }
+
+    // 4. Create org if name + domain provided
+    if (regOrg && regDomain) {
+      await api.post("/orgs", { name: regOrg, domain: regDomain, country: "IN" }).catch(() => {});
+    }
+
+    // 5. Seed default policies (idempotent)
+    await api.post("/policy/seed").catch(() => {});
+
+    signIn(
+      { ...loginData.user, risk_score: loginData.risk_score ?? 0, risk_level: loginData.risk_level ?? "LOW" },
+    );
+    navigate("/dashboard");
+    setLoading(false);
   };
 
   // ── Activate Account ───────────────────────────────────────────────────────
@@ -162,11 +195,6 @@ export default function Login() {
     }
   };
 
-  const card = {
-    background: "#1e293b", borderRadius: 16, padding: 36,
-    width: "100%", maxWidth: 460, border: "1px solid #334155",
-  };
-
   const tabBtn = (t) => ({
     flex: 1, padding: "8px 4px", border: "none", borderRadius: 8, cursor: "pointer",
     fontSize: 13, fontWeight: 600,
@@ -176,21 +204,21 @@ export default function Login() {
   });
 
   return (
-    <div style={{ minHeight: "100vh", background: "#0f172a", display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
-      <div style={card}>
+    <div style={S.page}>
+      <div style={S.card}>
         {/* Logo */}
-        <div style={{ textAlign: "center", marginBottom: 28 }}>
-          <div style={{ display: "flex", justifyContent: "center", marginBottom: 10 }}>
-            <div style={{ background: "#1d3a5f", borderRadius: 12, padding: 12 }}>
+        <div style={S.logoWrap}>
+          <div style={S.logoIconBox}>
+            <div style={S.logoIcon}>
               <Shield size={32} color="#3b82f6" />
             </div>
           </div>
-          <h1 style={{ fontSize: 22, fontWeight: 700, color: "#f1f5f9", margin: 0 }}>ZT-SDX</h1>
-          <p style={{ color: "#64748b", fontSize: 13, marginTop: 4, marginBottom: 0 }}>Zero Trust Secure Document Exchange</p>
+          <h1 style={S.h1}>ZT-SDX</h1>
+          <p style={S.subtitle}>Zero Trust Secure Document Exchange</p>
         </div>
 
         {/* Tabs */}
-        <div style={{ display: "flex", gap: 4, background: "#0f172a", padding: 4, borderRadius: 10, marginBottom: 24, border: "1px solid #334155" }}>
+        <div style={S.tabBar}>
           <button style={tabBtn("login")} onClick={() => { setTab("login"); clear(); setOtpRequired(false); }}>
             Sign In
           </button>
@@ -203,26 +231,20 @@ export default function Login() {
         </div>
 
         {/* Error / Success banners */}
-        {error && (
-          <div style={{ background: "#450a0a", border: "1px solid #ef4444", borderRadius: 8, padding: "10px 14px", color: "#fca5a5", fontSize: 13, marginBottom: 18 }}>
-            {error}
-          </div>
-        )}
-        {success && (
-          <div style={{ background: "#0f2a1a", border: "1px solid #16a34a", borderRadius: 8, padding: "10px 14px", color: "#86efac", fontSize: 13, marginBottom: 18 }}>
-            {success}
-          </div>
-        )}
+        {error && <div style={S.errorBar}>{error}</div>}
+        {success && <div style={S.successBar}>{success}</div>}
 
         {/* Risk score flash after login */}
-        {loginRisk && (
-          <div style={{ background: "#1e293b", border: `1px solid ${RISK_COLOR[loginRisk.risk_level] || "#3b82f6"}`, borderRadius: 8, padding: "10px 14px", fontSize: 13, marginBottom: 18, display: "flex", alignItems: "center", gap: 10 }}>
-            <span style={{ color: "#94a3b8" }}>Your risk score:</span>
-            <strong style={{ color: RISK_COLOR[loginRisk.risk_level] || "#3b82f6", fontSize: 16 }}>{loginRisk.risk_score}</strong>
-            <span style={{ fontSize: 11, padding: "2px 8px", borderRadius: 99, background: (RISK_COLOR[loginRisk.risk_level] || "#3b82f6") + "22", color: RISK_COLOR[loginRisk.risk_level] || "#3b82f6", fontWeight: 600 }}>{loginRisk.risk_level}</span>
-            <span style={{ color: "#64748b", fontSize: 12 }}>Redirecting…</span>
-          </div>
-        )}
+        <div style={S.riskHolder}>
+          {loginRisk && (
+            <div style={{ background: "#1e293b", border: `1px solid ${RISK_COLOR[loginRisk.risk_level] || "#3b82f6"}`, borderRadius: 8, padding: "10px 14px", fontSize: 13, marginBottom: 18, display: "flex", alignItems: "center", gap: 10 }}>
+              <span style={{ color: "#94a3b8" }}>Your risk score:</span>
+              <strong style={{ color: RISK_COLOR[loginRisk.risk_level] || "#3b82f6", fontSize: 16 }}>{loginRisk.risk_score}</strong>
+              <span style={{ fontSize: 11, padding: "2px 8px", borderRadius: 99, background: (RISK_COLOR[loginRisk.risk_level] || "#3b82f6") + "22", color: RISK_COLOR[loginRisk.risk_level] || "#3b82f6", fontWeight: 600 }}>{loginRisk.risk_level}</span>
+              <span style={{ color: "#64748b", fontSize: 12 }}>Redirecting…</span>
+            </div>
+          )}
+        </div>
 
         {/* ── SIGN IN ── */}
         {tab === "login" && !otpRequired && (
@@ -232,13 +254,13 @@ export default function Login() {
             <button type="submit" disabled={loading} style={{ ...btnStyle(loading), marginTop: 8 }}>
               {loading ? "Signing in…" : "Sign In"}
             </button>
-            <p style={{ textAlign: "center", fontSize: 12, color: "#475569", marginTop: 16, lineHeight: 1.6 }}>
+            <p style={S.bottomText}>
               New organization?{" "}
-              <strong style={{ color: "#3b82f6", cursor: "pointer" }} onClick={() => setTab("register")}>Register Org</strong>
+              <strong style={S.link} onClick={() => setTab("register")}>Register Org</strong>
               {" "}tab.
               <br />
               Got an activation code?{" "}
-              <strong style={{ color: "#3b82f6", cursor: "pointer" }} onClick={() => setTab("activate")}>Activate</strong>
+              <strong style={S.link} onClick={() => setTab("activate")}>Activate</strong>
               {" "}tab.
             </p>
           </form>
@@ -247,10 +269,10 @@ export default function Login() {
         {/* ── OTP ── */}
         {tab === "login" && otpRequired && (
           <form onSubmit={handleOtp}>
-            <div style={{ background: "#0f2a1a", border: "1px solid #16a34a", borderRadius: 8, padding: "10px 14px", color: "#86efac", fontSize: 13, marginBottom: 18 }}>
+            <div style={S.mfaBanner}>
               <strong>MFA Required.</strong>
               {otpHint && <> Your OTP: <strong style={{ letterSpacing: 2 }}>{otpHint}</strong></>}
-              <div style={{ fontSize: 11, color: "#4ade80", marginTop: 3 }}>Demo mode — production sends via email/SMS</div>
+              <div style={S.mfaHint}>Demo mode — production sends via email/SMS</div>
             </div>
             <Field
               label="Enter OTP Code"
@@ -263,11 +285,7 @@ export default function Login() {
             <button type="submit" disabled={loading} style={{ ...btnStyle(loading), marginTop: 8 }}>
               {loading ? "Verifying…" : "Verify OTP"}
             </button>
-            <button
-              type="button"
-              onClick={() => { setOtpRequired(false); clear(); }}
-              style={{ width: "100%", marginTop: 8, padding: "10px", background: "none", border: "1px solid #334155", borderRadius: 8, color: "#94a3b8", fontSize: 14, cursor: "pointer" }}
-            >
+            <button type="button" onClick={() => { setOtpRequired(false); clear(); }} style={S.backBtn}>
               ← Back
             </button>
           </form>
@@ -276,14 +294,14 @@ export default function Login() {
         {/* ── REGISTER ORG ── */}
         {tab === "register" && (
           <form onSubmit={handleRegister}>
-            <div style={{ background: "#1d3a5f", border: "1px solid #3b82f6", borderRadius: 8, padding: "10px 14px", fontSize: 12, color: "#93c5fd", marginBottom: 18 }}>
+            <div style={S.infoBox}>
               Creates a <strong>SUPER_ADMIN</strong> account and sets up your organization. Use once for first-time setup.
             </div>
-            <div style={{ fontSize: 12, fontWeight: 700, color: "#64748b", marginBottom: 10, textTransform: "uppercase", letterSpacing: 1 }}>Admin Account</div>
+            <div style={S.sectionLabel}>Admin Account</div>
             <Field label="Email" type="email" value={regEmail} onChange={setRegEmail} placeholder="admin@company.com" />
             <PasswordField label="Password" value={regPassword} onChange={setRegPassword} show={showPw} toggle={() => setShowPw(!showPw)} />
             <Field label="Confirm Password" type="password" value={regConfirm} onChange={setRegConfirm} placeholder="••••••••" />
-            <div style={{ fontSize: 12, fontWeight: 700, color: "#64748b", margin: "16px 0 10px", textTransform: "uppercase", letterSpacing: 1 }}>Organization</div>
+            <div style={S.sectionLabelGap}>Organization</div>
             <Field label="Organization Name" value={regOrg} onChange={setRegOrg} placeholder="Acme Corp" required={false} />
             <Field label="Domain" value={regDomain} onChange={setRegDomain} placeholder="acme.com" required={false} />
             <button type="submit" disabled={loading} style={{ ...btnStyle(loading), marginTop: 8 }}>
@@ -295,7 +313,7 @@ export default function Login() {
         {/* ── ACTIVATE ── */}
         {tab === "activate" && (
           <form onSubmit={handleActivate}>
-            <div style={{ background: "#1d3a5f", border: "1px solid #3b82f6", borderRadius: 8, padding: "10px 14px", fontSize: 12, color: "#93c5fd", marginBottom: 18 }}>
+            <div style={S.infoBox}>
               Enter the activation code your admin shared with you, then set your password.
             </div>
             <Field label="Activation Code" value={actCode} onChange={setActCode} placeholder="Paste your activation code" />
@@ -312,8 +330,8 @@ export default function Login() {
 
 function Field({ label, type = "text", value, onChange, placeholder, maxLength, extraStyle = {}, required = true }) {
   return (
-    <div style={{ marginBottom: 14 }}>
-      <label style={{ display: "block", fontSize: 13, color: "#94a3b8", marginBottom: 6 }}>{label}</label>
+    <div style={S.fieldWrap}>
+      <label style={S.fieldLabel}>{label}</label>
       <input
         type={type}
         value={value}
@@ -329,9 +347,9 @@ function Field({ label, type = "text", value, onChange, placeholder, maxLength, 
 
 function PasswordField({ label, value, onChange, show, toggle }) {
   return (
-    <div style={{ marginBottom: 14 }}>
-      <label style={{ display: "block", fontSize: 13, color: "#94a3b8", marginBottom: 6 }}>{label}</label>
-      <div style={{ position: "relative" }}>
+    <div style={S.fieldWrap}>
+      <label style={S.fieldLabel}>{label}</label>
+      <div style={S.pwWrap}>
         <input
           type={show ? "text" : "password"}
           value={value}
@@ -340,11 +358,7 @@ function PasswordField({ label, value, onChange, show, toggle }) {
           required
           style={{ ...inputStyle, paddingRight: 40 }}
         />
-        <button
-          type="button"
-          onClick={toggle}
-          style={{ position: "absolute", right: 12, top: "50%", transform: "translateY(-50%)", background: "none", border: "none", color: "#64748b", cursor: "pointer", padding: 0 }}
-        >
+        <button type="button" onClick={toggle} style={S.eyeBtn}>
           {show ? <EyeOff size={16} /> : <Eye size={16} />}
         </button>
       </div>

@@ -1,0 +1,52 @@
+CNNFOLE — 15 Critical/Architectural Flaws
+
+1. 🚨 process_frame() generates random synthetic data
+cnn_engine.py line ~251: The CNN engine's only "processing" path creates fake packets via random.randint(). The CNN has never seen a real network packet.
+2. 🚨 CNN weights are random — never trained
+All CNNLayer, GateCNN, AttackCNN (6-class classifier), and Autoencoder weights are Xavier-initialized once and never updated. The 6-class attack classifier returns random nonsense. The autoencoder's recon_error is MSE between two random projections — meaningless.
+3. 🚨 GateCNN.forward() is a hardcoded heuristic, not a learned gate
+if entropy > 0.60: prob += 0.35
+if rate_hz > 0.20: prob += 0.35
+Magic thresholds with no data backing. The comment says "TRAINING PHASE: More aggressive" but there is no training phase.
+4. 🚨 MambaSSM has static random weights — no learning possible
+The SSM matrices (A_log, B_proj, C_proj, delta_proj) are initialized with Xavier and never updated. The state h is just a random projection of the input. A real Mamba SSM learns these matrices through backpropagation; this one doesn't.
+5. 🚨 Arbitrary gate decomposition of SSM state
+rnn_engine.py:100 — Splits the 32-dim state into h[:16]/h[16:] calling them "forget" and "input" gate approximations. This is incorrect — Mamba SSMs don't have explicit gates like LSTMs. This is a category error.
+6. 🚨 HierarchicalSSM uses hardcoded tiered thresholds
+PROMOTE_THRESH=0.50, SKIP_THRESH=0.20, TICK_RATES=[1,10,60,600] — no data drives these values. L2l-global updates every 600 segments regardless of attack velocity.
+7. 🚨 Attention uses random query → meaningless weights
+_single_head_attention() uses tokens[0] (the CNN embedding) as the query. Since the CNN is untrained, this embedding is random noise. The attention distribution is meaningless.
+8. ❌ MetaLearningCoordinator adjusts weights based on score variance with no ground truth
+The "BATCH UPDATE" adjusts fusion_weights["cnn"] ±0.05 based on np.var(scores). Without labels, there's no signal — this is just random drift.
+9. ❌ MULTI_STAGE_PATTERNS are hardcoded attack sequences
+Hardcoded patterns like PortScan → BruteForce → LateralMovement — not learned from any dataset. Real multi-stage attacks rarely follow this exact sequence.
+10. ❌ IDS Service silently falls back to ALLOW on failure
+apps/ids-service/main.py — if CNNFOLE import or execution fails, traffic is ALLOWED silently with no alert. The ML engine is effectively dead code in deployments.
+11. ❌ C++ Python parity gap
+The C++ headers (ids_model.hpp, ids_level0.hpp) have training logic, parameter versioning, and checksum verification. The Python implementation has none of this. The two codebases have diverged.
+12. ❌ No training pipeline despite included datasets
+The real_datasets/ directory has CICIDS-2017 data (20 CSVs), but nothing in CNNFOLE trains on them. The Python code has no train() method or data loader.
+13. ❌ Missing input validation on CNN forward
+CNNLayer.forward() does x[:self.in_dim] — silently truncates or under-pads inputs with no error.
+14. ❌ force_all parameter in HierarchicalSSM.update() is dead code
+The parameter exists but no caller ever passes it.
+15. ❌ process_features returns context on EVERY call, not just flush
+The return dict at line ~360 is built every call, but the rnn_context event is only emitted on flush. The return dict is computationally identical whether or not flush happened.
+
+
+Risk-Service — 7 Issues
+
+1. 🚨 ML model returns 0 (never trained, never triggered)
+ml_model.py:64 — return 0.0. The POST /risk/train endpoint exists but is never called. No scheduler, no cron, no build step triggers it.
+2. 🚨 Stale docstring contradicts behavior
+ml_model.py:35 says "returns a neutral score of 50" but ml_model.py:64 returns 0.0. The comment was not updated when the behavior changed.
+3. ❌ Worker sends minimal features → all feature values are 0
+worker-service/app/clients/risk_client.py sends only event, user_id, sensitivity. No IP → geo_distance_km=0, no device info → device_trust=100, no auth history → failed_logins_1h=0. The feature vector is essentially all zeros.
+4. ❌ Rule engine has no rules for normal user operations
+rules.py:113-132 — All 15 rules fire only on explicit anomalies (failed logins, impossible travel, etc.). A normal file upload generates zero rule score. The only rules that could fire for file operations (secret_file_access, rapid_download) require specific conditions not present in routine usage.
+5. ❌ Feature extractor doesn't increment anything for non-SECRET file uploads
+extractor.py:53-56 — FILE_UPLOAD with sensitivity != "SECRET" increments nothing. Even SECRET only increments secret_file_accesses += 1.
+6. ❌ Risk score for user is stored in auth-service but never synced from risk-service
+User.risk_score in auth-service stays 0 forever. The actual score lives in RiskProfile.risk_score in risk-service. No cross-service sync mechanism exists.
+7. ❌ No model versioning or drift detection
+The ML model (IsolationForest) is saved to MinIO and loaded at startup, but there's no mechanism to detect when the model has drifted or when retraining is needed. The training data (risk_events table) grows unbounded.

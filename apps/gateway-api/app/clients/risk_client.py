@@ -1,8 +1,11 @@
 from typing import Optional
 
-import httpx
-
 from app.clients.config import RISK_URL
+from app.clients.http_client import get_client
+
+_client = get_client("risk", default_timeout=10.0)
+
+RISK_TIMEOUT = 2.0
 
 
 async def score_event(
@@ -18,11 +21,6 @@ async def score_event(
     is_tor: bool = False,
     token: Optional[str] = None,
 ) -> dict:
-    """
-    Send a telemetry event to the ML risk service and get a score back.
-    Returns: risk_score, level, recommended_action, rule_score, ml_score, fired_rules
-    Falls back to low-risk defaults if service is unavailable.
-    """
     payload = {
         "event": event,
         "user_id": user_id,
@@ -48,15 +46,14 @@ async def score_event(
         headers["Authorization"] = f"Bearer {token}"
 
     try:
-        async with httpx.AsyncClient(timeout=2.0) as client:
-            response = await client.post(
-                f"{RISK_URL}/risk/score",
-                json=payload,
-                headers=headers,
-            )
+        response = await _client.post(
+            f"{RISK_URL}/risk/score",
+            json=payload,
+            headers=headers,
+            timeout=RISK_TIMEOUT,
+        )
         return response.json()
     except Exception:
-        # Risk service unavailable — fail open with low risk
         return {
             "risk_score": 10,
             "level": "LOW",
@@ -68,16 +65,15 @@ async def score_event(
 
 
 async def get_user_risk(user_id: str, token: Optional[str] = None) -> dict:
-    """Fetch the current risk profile for a user from the risk service."""
     headers = {}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     try:
-        async with httpx.AsyncClient(timeout=2.0) as client:
-            response = await client.get(
-                f"{RISK_URL}/risk/user/{user_id}/profile",
-                headers=headers,
-            )
+        response = await _client.get(
+            f"{RISK_URL}/risk/user/{user_id}/profile",
+            headers=headers,
+            timeout=RISK_TIMEOUT,
+        )
         return response.json()
     except Exception:
         return {"risk_score": 0, "risk_level": "LOW", "recommended_action": "ALLOW"}

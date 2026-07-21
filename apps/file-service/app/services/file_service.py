@@ -1,10 +1,25 @@
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Optional, cast
 
 from sqlalchemy.orm import Session
 
 from app.models.file import File
 from app.models.share import Share
+from app.storage.minio_client import remove_file
+
+
+VALID_TRANSITIONS = {
+    frozenset({"SCANNING", "ACTIVE"}),
+    frozenset({"SCANNING", "QUARANTINED"}),
+    frozenset({"ACTIVE", "QUARANTINED"}),
+    frozenset({"QUARANTINED", "ACTIVE"}),
+}
+
+
+def _valid_transition(from_status: str, to_status: str) -> bool:
+    if from_status == to_status:
+        return True
+    return frozenset({from_status, to_status}) in VALID_TRANSITIONS
 
 
 def create_file(
@@ -17,7 +32,7 @@ def create_file(
     size: int,
     sha256: str,
     sensitivity: str = "INTERNAL",
-    status: str = "QUARANTINED",
+    status: str = "SCANNING",
     dek_wrapped: Optional[str] = None,
 ):
     file = File(
@@ -29,7 +44,7 @@ def create_file(
         size=size,
         sha256=sha256,
         sensitivity=sensitivity,
-        status="SCANNING",
+        status=status,
         risk_score=0,
         dek_wrapped=dek_wrapped,
     )
@@ -56,6 +71,8 @@ def delete_file(db: Session, file_id: str):
     file = get_file(db, file_id)
     if file is None:
         return None
+    stored_name = cast(str, file.stored_name)
+    remove_file(stored_name)
     db.delete(file)
     db.commit()
     return file
@@ -65,12 +82,33 @@ def update_risk(db: Session, file_id: str, risk_score: int, status: str):
     file = get_file(db, file_id)
     if file is None:
         return None
-    # Use setattr to avoid Pylance Column assignment errors
+    current_status = cast(str, file.status)
+    if not _valid_transition(current_status, status):
+        raise ValueError(
+            f"Invalid status transition: {current_status} -> {status}"
+        )
     setattr(file, "risk_score", risk_score)
     setattr(file, "status", status)
     db.commit()
     db.refresh(file)
     return file
+
+
+def sweep_stuck_files(db: Session, max_age_minutes: int = 30):
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=max_age_minutes)
+    stuck = (
+        db.query(File)
+        .filter(File.status == "SCANNING")
+        .filter(File.created_at < cutoff)
+        .all()
+    )
+    count = 0
+    for f in stuck:
+        setattr(f, "status", "ERROR")
+        count += 1
+    if count:
+        db.commit()
+    return count
 
 
 def create_share(

@@ -21,7 +21,13 @@ from pydantic import BaseModel
 import uvicorn
 
 # Add CNNFOLE ai-architecture to path
-sys.path.insert(0, "/home/daksh/working/hackathon/zt-SDX/CNNFOLE/ai-architecture")
+# Docker: /cnnfole/ai-architecture (via COPY CNNFOLE /cnnfole)
+# Local dev: relative to workspace
+import os as _os
+_cnnfole_path = "/cnnfole/ai-architecture"
+if not _os.path.isdir(_cnnfole_path):
+    _cnnfole_path = _os.path.join(_os.path.dirname(__file__), "..", "..", "CNNFOLE", "ai-architecture")
+sys.path.insert(0, _cnnfole_path)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)

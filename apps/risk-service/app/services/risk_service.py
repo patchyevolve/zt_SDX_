@@ -1,7 +1,10 @@
 import logging
+
+import httpx
 from sqlalchemy.orm import Session
 
 from app.clients import alert_client, audit_client
+from app.core.config import settings
 from app.features.schemas import TelemetryEvent
 from app.features.extractor import FeatureExtractor
 from app.features.store import FeatureStore
@@ -47,6 +50,7 @@ class RiskService:
         # 4. Persist everything to Postgres
         await self._persist_event(event, result)
         await self._upsert_profile(event.user_id, result)
+        await self._sync_risk_score_to_auth(event.user_id, result.final_score)
         await self._persist_alerts(event.user_id, alerts)
 
         # 5. Save feature snapshot with the final score attached
@@ -116,6 +120,17 @@ class RiskService:
             )
             self.db.add(profile)
         self.db.commit()
+
+    async def _sync_risk_score_to_auth(self, user_id: str, score: float):
+        """Push the latest risk score back to auth-service's User.risk_score column."""
+        try:
+            async with httpx.AsyncClient(timeout=2.0) as client:
+                await client.patch(
+                    f"{settings.AUTH_URL}/auth/users/{user_id}/risk-score",
+                    params={"risk_score": int(round(score))},
+                )
+        except Exception as exc:
+            logger.debug(f"Failed to sync risk_score to auth-service: {exc}")
 
     async def _persist_alerts(self, user_id: str, alerts: list):
         """Persist detected alerts to the local risk DB for history."""

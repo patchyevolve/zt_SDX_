@@ -8,12 +8,23 @@ Usage:
 
 from typing import List
 
-from fastapi import Depends, HTTPException
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi import HTTPException, Request
 
 from app.clients import auth_client
 
-_bearer = HTTPBearer()
+
+async def get_token(request: Request) -> str:
+    """
+    Extract JWT token from Authorization header or access_token cookie.
+    Cookie fallback enables HttpOnly-based auth with no frontend token management.
+    """
+    auth = request.headers.get("Authorization")
+    if auth and auth.startswith("Bearer "):
+        return auth[7:]
+    token = request.cookies.get("access_token")
+    if token:
+        return token
+    raise HTTPException(status_code=401, detail="Not authenticated")
 
 # Role privilege levels
 PRIVILEGE = {
@@ -29,9 +40,9 @@ PRIVILEGE = {
 def require_roles(allowed_roles: List[str]):
     """Dependency: user must have one of the specified roles."""
     async def _check(
-        credentials: HTTPAuthorizationCredentials = Depends(_bearer),
+        request: Request,
     ) -> dict:
-        token = credentials.credentials
+        token = await get_token(request)
         user = await auth_client.me(token)
         role = user.get("role", "")
         if role not in allowed_roles:
@@ -46,9 +57,9 @@ def require_roles(allowed_roles: List[str]):
 def require_min_privilege(min_level: int):
     """Dependency: user must have at least min_level privilege."""
     async def _check(
-        credentials: HTTPAuthorizationCredentials = Depends(_bearer),
+        request: Request,
     ) -> dict:
-        token = credentials.credentials
+        token = await get_token(request)
         user = await auth_client.me(token)
         role = user.get("role", "")
         level = PRIVILEGE.get(role, 0)

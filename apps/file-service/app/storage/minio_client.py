@@ -44,3 +44,12 @@ def get_file_bytes(object_name: str) -> bytes:
     finally:
         response.close()
         response.release_conn()
+
+
+def remove_file(object_name: str):
+    """Delete an object from MinIO. No-op if the object doesn't exist."""
+    try:
+        client.remove_object(BUCKET, object_name)
+    except Exception as exc:
+        if "Not Found" not in str(exc) and "NoSuchKey" not in str(exc):
+            raise

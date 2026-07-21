@@ -1,7 +1,6 @@
 import React, { useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
-import { logout } from "../api/auth";
 import {
   Shield, Files, BarChart2, Bell, Settings,
   LogOut, Menu, X, ChevronRight, Lock
@@ -31,8 +30,7 @@ export default function Layout({ children }) {
   const [open, setOpen] = useState(true);
 
   const handleLogout = async () => {
-    try { await logout(); } catch {}
-    signOut();
+    await signOut();
     navigate("/login");
   };
 

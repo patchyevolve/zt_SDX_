@@ -1,20 +1,23 @@
 import io
 import pickle
 import logging
+from datetime import datetime, timezone
 
 import numpy as np
 import boto3
 from sklearn.ensemble import IsolationForest
 from sqlalchemy.orm import Session
 
+from app.core.cache import rdb
 from app.core.config import settings
 from app.models.risk_feature import RiskFeature
 from app.scoring.ml_model import ml_model, FEATURE_ORDER
 
 logger = logging.getLogger(__name__)
 
-MODEL_KEY = "models/isolation_forest.pkl"
-MIN_SAMPLES = 100   # don't bother training until we have enough data
+MODEL_KEY_PREFIX = "models/isolation_forest"
+MIN_SAMPLES = 100
+MODEL_VERSION_KEY = "ml:model_version"
 
 
 def _get_minio_client():
@@ -24,6 +27,20 @@ def _get_minio_client():
         aws_access_key_id=settings.MINIO_ROOT_USER,
         aws_secret_access_key=settings.MINIO_ROOT_PASSWORD,
     )
+
+
+def _next_model_version() -> int:
+    """Atomically increment and return the next model version via Redis."""
+    return rdb.incr(MODEL_VERSION_KEY)
+
+
+def _current_model_version() -> int:
+    val = rdb.get(MODEL_VERSION_KEY)
+    return int(val) if val else 0
+
+
+def _model_key(version: int) -> str:
+    return f"{MODEL_KEY_PREFIX}_v{version}.pkl"
 
 
 class ModelTrainer:
@@ -45,7 +62,6 @@ class ModelTrainer:
         """
         Full retrain cycle. Returns a status dict.
         """
-        # 1. Pull feature history from Postgres
         rows = self.db.query(RiskFeature).order_by(RiskFeature.created_at.desc()).all()
 
         if len(rows) < MIN_SAMPLES:
@@ -55,7 +71,6 @@ class ModelTrainer:
                 "reason": f"need {MIN_SAMPLES} samples, have {len(rows)}"
             }
 
-        # 2. Build feature matrix (n_samples × n_features)
         X = np.array([
             [getattr(row, f) for f in FEATURE_ORDER]
             for row in rows
@@ -63,8 +78,6 @@ class ModelTrainer:
 
         logger.info(f"Training IsolationForest on {X.shape[0]} samples...")
 
-        # 3. Train
-        # contamination=0.05 means we expect ~5% of data to be anomalous
         model = IsolationForest(
             n_estimators=100,
             contamination=0.05,
@@ -73,23 +86,29 @@ class ModelTrainer:
         )
         model.fit(X)
 
-        # 4. Serialise and upload to MinIO
+        version = _next_model_version()
+        key = _model_key(version)
+
         model_bytes = pickle.dumps(model)
         self.minio.put_object(
             Bucket=settings.MINIO_BUCKET,
-            Key=MODEL_KEY,
+            Key=key,
             Body=io.BytesIO(model_bytes),
             ContentLength=len(model_bytes),
         )
-        logger.info(f"Model saved to MinIO: {settings.MINIO_BUCKET}/{MODEL_KEY}")
+        logger.info(f"Model v{version} saved to MinIO: {settings.MINIO_BUCKET}/{key}")
 
-        # 5. Hot-reload into the live ml_model singleton (no restart needed)
+        old_ready = ml_model.is_ready()
         ml_model.load(model_bytes)
+        new_ready = ml_model.is_ready()
 
         return {
             "status": "success",
+            "version": version,
             "samples_used": X.shape[0],
-            "model_key": MODEL_KEY,
+            "model_key": key,
+            "training_time": datetime.now(timezone.utc).isoformat(),
+            "model_reloaded": new_ready,
         }
 
     def load_latest(self):
@@ -97,10 +116,16 @@ class ModelTrainer:
         Called at service startup — loads the most recently trained model from MinIO
         so we don't start blind after a restart.
         """
+        version = _current_model_version()
+        if version == 0:
+            logger.info("No model version found in Redis (will use rules only)")
+            return
+
+        key = _model_key(version)
         try:
-            obj = self.minio.get_object(Bucket=settings.MINIO_BUCKET, Key=MODEL_KEY)
+            obj = self.minio.get_object(Bucket=settings.MINIO_BUCKET, Key=key)
             model_bytes = obj["Body"].read()
             ml_model.load(model_bytes)
-            logger.info("Loaded existing ML model from MinIO on startup")
+            logger.info(f"Loaded ML model v{version} from MinIO on startup")
         except Exception as e:
-            logger.warning(f"No existing model in MinIO (will use rules only): {e}")
+            logger.warning(f"Could not load model v{version} from MinIO: {e}")

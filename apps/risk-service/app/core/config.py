@@ -32,9 +32,11 @@ class Settings:
 
     # ── JWT (for validating inbound tokens from other services) ───────────────
     JWT_SECRET = required("JWT_SECRET")
+    JWT_SECONDARY_SECRET = os.getenv("JWT_SECONDARY_SECRET")
     JWT_ALGORITHM = required("JWT_ALGORITHM")
 
     # ── Inter-service URLs ────────────────────────────────────────────────────
+    AUTH_URL = required("AUTH_URL")
     AUDIT_URL = required("AUDIT_URL")
     ALERT_URL = os.getenv("ALERT_URL", "http://alert-service:8000")
 

@@ -1,5 +1,6 @@
 import json
 from typing import Optional, cast
+
 from sqlalchemy.orm import Session
 
 from app.core.cache import rdb
@@ -7,68 +8,67 @@ from app.features.schemas import FeatureVector
 from app.models.risk_feature import RiskFeature
 
 
-# How long to keep feature vectors in Redis (1 hour)
 FEATURE_TTL_SECONDS = 3600
 
+COUNTER_FIELDS = frozenset({
+    "failed_logins_1h",
+    "failed_logins_24h",
+    "rapid_download_count",
+    "secret_file_accesses",
+    "denied_attempts",
+})
 
-def _redis_key(user_id: str) -> str:
+
+def _state_key(user_id: str) -> str:
     return f"features:{user_id}"
 
 
+def _counters_key(user_id: str) -> str:
+    return f"features:{user_id}:counters"
+
+
 class FeatureStore:
-    """
-    Two-layer storage for feature vectors.
-
-    Redis  → hot layer, fast lookup for scoring (TTL = 1 hour)
-    Postgres → cold layer, full history for ML training
-
-    Read path:  Redis first → fall back to Postgres if miss → return empty vector if new user
-    Write path: always write to both
-    """
 
     def __init__(self, db: Session):
         self.db = db
 
     async def get(self, user_id: str) -> FeatureVector:
-        """Load a user's current feature vector. Redis first, then Postgres."""
-
-        # 1. Try Redis — rdb is sync (decode_responses=True) so returns str | None
-        raw: Optional[str] = cast(Optional[str], rdb.get(_redis_key(user_id)))
-        if raw:
-            return FeatureVector(**json.loads(raw))
-
-        # 2. Fall back to latest Postgres record
-        row = (
-            self.db.query(RiskFeature)
-            .filter(RiskFeature.user_id == user_id)
-            .order_by(RiskFeature.created_at.desc())
-            .first()
-        )
-        if row:
-            vector = FeatureVector(
-                failed_logins_1h=float(cast(float, row.failed_logins_1h) or 0),
-                failed_logins_24h=float(cast(float, row.failed_logins_24h) or 0),
-                new_device=bool(cast(bool, row.new_device)),
-                geo_distance_km=float(cast(float, row.geo_distance_km) or 0),
-                rapid_download_count=float(cast(float, row.rapid_download_count) or 0),
-                secret_file_accesses=float(cast(float, row.secret_file_accesses) or 0),
-                denied_attempts=float(cast(float, row.denied_attempts) or 0),
-                device_trust=float(cast(float, row.device_trust) or 0),
+        raw_state = cast(Optional[str], rdb.get(_state_key(user_id)))
+        if raw_state:
+            state = json.loads(raw_state)
+        else:
+            row = (
+                self.db.query(RiskFeature)
+                .filter(RiskFeature.user_id == user_id)
+                .order_by(RiskFeature.created_at.desc())
+                .first()
             )
-            # Warm up Redis for next time
-            rdb.setex(_redis_key(user_id), FEATURE_TTL_SECONDS, vector.model_dump_json())
-            return vector
+            if row:
+                state = {
+                    "new_device": bool(cast(bool, row.new_device)),
+                    "geo_distance_km": float(cast(float, row.geo_distance_km) or 0),
+                    "device_trust": float(cast(float, row.device_trust) or 0),
+                }
+                rdb.setex(_state_key(user_id), FEATURE_TTL_SECONDS, json.dumps(state))
+            else:
+                state = {}
 
-        # 3. Brand new user — return default (all zeros)
-        return FeatureVector()
+        data = {f: 0.0 for f in COUNTER_FIELDS}
+        data.update(state)
+
+        raw_counters = rdb.hgetall(_counters_key(user_id))
+        if raw_counters:
+            for field, val in raw_counters.items():
+                if field in COUNTER_FIELDS:
+                    data[field] = float(cast(str, val))
+
+        return FeatureVector(**data)
 
     async def save(self, user_id: str, vector: FeatureVector, final_score: float = 0.0):
-        """Persist a feature vector snapshot to both Redis and Postgres."""
+        state = {k: v for k, v in vector.model_dump().items() if k not in COUNTER_FIELDS}
+        rdb.setex(_state_key(user_id), FEATURE_TTL_SECONDS, json.dumps(state))
+        rdb.expire(_counters_key(user_id), FEATURE_TTL_SECONDS)
 
-        # Write to Redis (hot, with TTL)
-        rdb.setex(_redis_key(user_id), FEATURE_TTL_SECONDS, vector.model_dump_json())
-
-        # Write snapshot to Postgres (cold, permanent history for training)
         row = RiskFeature(
             user_id=user_id,
             failed_logins_1h=vector.failed_logins_1h,
@@ -84,6 +84,22 @@ class FeatureStore:
         self.db.add(row)
         self.db.commit()
 
+    async def apply_counter_updates(
+        self,
+        user_id: str,
+        increments: dict[str, int],
+        resets: dict[str, int],
+    ):
+        pipe = rdb.pipeline()
+        for field, delta in increments.items():
+            if delta != 0:
+                pipe.hincrby(_counters_key(user_id), field, delta)
+        for field, value in resets.items():
+            pipe.hset(_counters_key(user_id), field, str(value))
+        if increments or resets:
+            pipe.expire(_counters_key(user_id), FEATURE_TTL_SECONDS)
+        pipe.execute()
+
     async def clear(self, user_id: str):
-        """Reset a user's feature vector (e.g. after a risk review resolves)."""
-        rdb.delete(_redis_key(user_id))
+        rdb.delete(_state_key(user_id))
+        rdb.delete(_counters_key(user_id))

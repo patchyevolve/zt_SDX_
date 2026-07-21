@@ -1,0 +1,32 @@
+@keyframes fadeIn {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+
+.page { animation: fadeIn 0.5s ease-out; }
+.headerRow { display: flex; justify-content: space-between; align-items: flex-end; margin-bottom: 32px; }
+.labelRow { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.vaultLabel { font-size: 12px; font-weight: 700; color: #a855f7; text-transform: uppercase; letter-spacing: 0.1em; }
+.vaultDot { width: 40px; height: 1px; background: #1e293b; }
+.h1 { font-size: 28px; font-weight: 800; color: #f8fafc; margin: 0; letter-spacing: -0.02em; }
+.h1Accent { color: #a855f7; }
+.subtitle { color: #64748b; font-size: 15px; margin-top: 8px; font-weight: 500; }
+.tabBar { display: flex; gap: 4px; margin-bottom: 32px; background: rgba(30, 41, 59, 0.4); border-radius: 12px; padding: 4px; border: 1px solid #1e293b; flex-wrap: wrap; }
+.tableWrap { background: #0f172a; border-radius: 16px; border: 1px solid #1e293b; overflow: hidden; box-shadow: 0 4px 20px rgba(0,0,0,0.2); }
+.table { width: 100%; border-collapse: collapse; }
+.th { padding: 16px 24px; text-align: left; font-size: 11px; color: #475569; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; }
+.td { padding: 16px 24px; }
+.tr { border-top: 1px solid #1e293b; transition: all 0.2s; }
+.loading { padding: 64px; text-align: center; color: #64748b; font-size: 15px; }
+.empty { padding: 64px; text-align: center; color: #64748b; font-size: 15px; }
+:global(table tbody tr:hover) { background: rgba(30, 41, 59, 0.3); }
+:global(.admin-tab:hover) { background: rgba(59, 130, 246, 0.1) !important; color: #fff !important; }
+.flexRow { display: flex; gap: 24px; flex-wrap: wrap; }
+.label { font-size: 12px; font-weight: 700; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.05em; display: block; margin-bottom: 8px; }
+.input { width: 100%; padding: 12px 16px; background: #0f172a; border: 1px solid #1e293b; border-radius: 10px; color: #f8fafc; font-size: 14px; box-sizing: border-box; }
+.primaryBtn { width: 100%; padding: 12px; background: #3b82f6; border: none; border-radius: 10px; color: #fff; font-weight: 700; font-size: 14px; cursor: pointer; box-shadow: 0 4px 12px rgba(59, 130, 246, 0.3); }
+.microLabel { font-size: 10px; color: #475569; font-weight: 800; text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 4px; }
+.modalOverlay { position: fixed; inset: 0; background: rgba(0,0,0,0.8); backdrop-filter: blur(4px); display: flex; align-items: center; justify-content: center; z-index: 100; padding: 16px; }
+.modalCard { background: #0f172a; border-radius: 20px; padding: 32px; width: 100%; max-width: 480px; border: 1px solid #1e293b; box-shadow: 0 25px 50px -12px rgba(0,0,0,0.5); }
+.modalCardSub { background: #0b1120; border-radius: 16px; padding: 20px; text-align: center; border: 1px solid #1e293b; }

@@ -12,7 +12,7 @@ export const verifyOtp = (challenge_id, otp) =>
 export const logout = () => api.post("/logout");
 
 // GET /me → {id, email, role, org_id, clearance_level, status}
-export const getMe = () => api.get("/me");
+export const getMe = (signal) => api.get("/me", { signal });
 
 // POST /refresh → {access_token, refresh_token}
 export const refreshToken = (refresh_token) =>
@@ -30,9 +30,9 @@ export const provision = (org_id, email, role_name, department_name) =>
 export const activate = (activation_code, password) =>
   api.post("/activate", { activation_code, password });
 
-// POST /auth/devices/register?device_fingerprint=X
+// POST /auth/devices/register
 export const registerDevice = (device_fingerprint) =>
-  api.post(`/auth/devices/register?device_fingerprint=${encodeURIComponent(device_fingerprint)}`);
+  api.post("/auth/devices/register", { device_fingerprint });
 
 // GET /auth/devices → {devices: [{id, fingerprint, trusted, last_seen}]}
 export const listDevices = () => api.get("/auth/devices");

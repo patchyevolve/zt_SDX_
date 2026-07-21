@@ -117,3 +117,16 @@ def update_user_manager(
         db.commit()
         db.refresh(user)
     return user
+
+
+def update_user_risk_score(
+    db: Session,
+    user_id: str,
+    risk_score: int,
+):
+    user = get_user_by_id(db, user_id)
+    if user:
+        user.risk_score = risk_score
+        db.commit()
+        db.refresh(user)
+    return user

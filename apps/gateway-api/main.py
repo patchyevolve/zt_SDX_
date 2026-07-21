@@ -7,7 +7,14 @@ import uvicorn
 from app.api.gateway_routes import router as gateway_router
 from app.middleware.ids_shield import IDSShieldMiddleware
 
+from app.clients.http_client import shutdown as shutdown_http_clients
+
 app = FastAPI(title="gateway-api", redirect_slashes=False)
+
+
+@app.on_event("shutdown")
+async def shutdown():
+    await shutdown_http_clients()
 
 # ─── CORS ─────────────────────────────────────────────────────────────────────
 # Origins are read from the CORS_ORIGINS env var (comma-separated).

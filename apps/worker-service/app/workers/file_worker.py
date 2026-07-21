@@ -5,7 +5,12 @@ from app.clients.alert_client import create_alert
 from app.clients.audit_client import log
 from app.clients.file_client import get_file_content, update_risk
 from app.clients.risk_client import score_file_event
-from app.queue.redis_queue import dequeue
+from app.queue.redis_queue import (
+    ack,
+    claim_pending,
+    dequeue,
+    nack,
+)
 from app.workers.scanner import scan_content
 
 logger = logging.getLogger(__name__)
@@ -17,34 +22,30 @@ def process_job(job: dict):
     filename = job.get("filename", "")
     stored_name = job.get("stored_name", "")
     mime_type = job.get("mime_type", "")
-    # sensitivity is now passed from gateway-api via the queue payload
     sensitivity = job.get("sensitivity", "INTERNAL")
 
     logger.info(f"Processing job: file_id={file_id} owner_id={owner_id} filename={filename} sensitivity={sensitivity}")
 
-    # 1. Run DLP scan on file content (skip for large binary files)
     dlp_clean = True
     dlp_matches = []
-    
-    # Heuristic: skip DLP text scan for binary files (>10MB) likely to be media or complex formats
-    # Scanning raw binary as text causes massive false positives (PAN/Aadhaar matches)
+
     binary_extensions = [
-        ".mp4", ".mp3", ".avi", ".mov", ".mkv", ".wav", ".flv", ".wmv",  # Media
-        ".pptx", ".docx", ".xlsx", ".zip", ".tar", ".gz", ".7z",         # Complex/Compressed
-        ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".exe", ".bin"         # Binary/Images
+        ".mp4", ".mp3", ".avi", ".mov", ".mkv", ".wav", ".flv", ".wmv",
+        ".pptx", ".docx", ".xlsx", ".zip", ".tar", ".gz", ".7z",
+        ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".exe", ".bin",
     ]
     is_binary = (
         any(filename.lower().endswith(ext) for ext in binary_extensions) or
         (mime_type and (
-            mime_type.startswith("video/") or 
-            mime_type.startswith("audio/") or 
+            mime_type.startswith("video/") or
+            mime_type.startswith("audio/") or
             mime_type.startswith("image/") or
             mime_type == "application/pdf" or
             mime_type == "application/zip" or
             "officedocument" in mime_type.lower()
         ))
     )
-    
+
     try:
         content = get_file_content(stored_name)
         if content:
@@ -59,7 +60,6 @@ def process_job(job: dict):
     except Exception as e:
         logger.warning(f"DLP scan failed: {e} — treating as clean")
 
-    # 2. Score via risk-service (ML-powered)
     risk_result = score_file_event(
         user_id=owner_id,
         file_id=file_id,
@@ -68,11 +68,15 @@ def process_job(job: dict):
     )
     score = risk_result.get("risk_score", 0)
 
-    # 3. Determine final file status
-    # DLP match adds a significant risk penalty
+    SENSITIVITY_BASE = {
+        "PUBLIC": 5,
+        "INTERNAL": 10,
+        "CONFIDENTIAL": 25,
+        "SECRET": 50,
+    }
+
     if not dlp_clean:
         final_status = "QUARANTINED"
-        # Significant penalty for sensitive data findings, but allow the ML score to contribute
         final_score = min(score + 60, 100)
         logger.warning(f"DLP matches found for file_id={file_id}: {dlp_matches}")
     elif score >= 80:
@@ -80,13 +84,11 @@ def process_job(job: dict):
         final_score = score
     else:
         final_status = "ACTIVE"
-        final_score = score
+        final_score = max(score, SENSITIVITY_BASE.get(sensitivity, 10))
 
-    # 4. Update file in file-service with final risk score and status
     updated = update_risk(file_id=file_id, risk_score=int(final_score), status=final_status)
     logger.info(f"File updated: {updated}")
 
-    # 5. Audit log
     log(
         actor=owner_id,
         action="SCAN_COMPLETE",
@@ -94,7 +96,6 @@ def process_job(job: dict):
         result=final_status,
     )
 
-    # 6. Alert if quarantined
     if final_status == "QUARANTINED":
         reason = "DLP_MATCH" if not dlp_clean else "HIGH_RISK_SCORE"
         alert = create_alert(
@@ -107,15 +108,32 @@ def process_job(job: dict):
 
 
 def run():
-    logger.info("Worker started — polling Redis queue")
+    logger.info("Worker started — polling Redis stream")
+
+    pending = claim_pending()
+    if pending:
+        logger.info(f"Claimed {len(pending)} pending jobs from crashed workers")
+        for msg_id, msg_data in pending:
+            try:
+                process_job(msg_data)
+                ack(msg_id)
+            except Exception as e:
+                logger.error(f"Pending job failed: {e} — msg_id={msg_id}")
+                nack(msg_id)
 
     while True:
-        job = dequeue()
+        try:
+            msg_id, msg_data = dequeue()
 
-        if job:
+            if msg_id is None:
+                continue
+
             try:
-                process_job(job)
+                process_job(msg_data)
+                ack(msg_id)
             except Exception as e:
-                logger.error(f"Job failed: {e} — job={job}")
-
-        time.sleep(2)
+                logger.error(f"Job failed: {e} — msg_id={msg_id} job={msg_data}")
+                nack(msg_id)
+        except Exception as e:
+            logger.exception(f"Dequeue error: {e}")
+            time.sleep(5)

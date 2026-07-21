@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.core.db import get_db
 from app.crypto.encryption import (
-    decrypt, decrypt_chunked, decrypt_stream,
+    decrypt, decrypt_chunked, decrypt_chunked_generator, decrypt_stream,
     encrypt, encrypt_stream,
     generate_dek, pack_dek_blob, pack_dek_blob_chunked, unpack_dek_blob,
     CHUNK_SIZE,
@@ -91,7 +91,7 @@ async def upload(
         mime_type=content_type,
         size=len(content),  # original plaintext size
         sha256=sha256,
-        status="QUARANTINED",
+        status="SCANNING",
         dek_wrapped=dek_blob,
         sensitivity=sensitivity.upper(),
     )
@@ -235,6 +235,25 @@ def list_shares_endpoint(
     }
 
 
+@router.delete("/shares/{share_id}")
+def revoke_share_endpoint(
+    share_id: str,
+    db: Session = Depends(get_db),
+):
+    """Revoke a share link by setting its status to REVOKED."""
+    from app.models.share import Share as ShareModel
+
+    share = db.query(ShareModel).filter(ShareModel.id == share_id).first()
+    if share is None:
+        raise HTTPException(status_code=404, detail="Share not found")
+    if cast(str, share.status) == "REVOKED":
+        raise HTTPException(status_code=409, detail="Share already revoked")
+
+    setattr(share, "status", "REVOKED")
+    db.commit()
+    return {"message": "Share revoked", "share_id": share_id}
+
+
 @router.get("/shares/{share_token}")
 def download_via_share(
     share_token: str,
@@ -268,14 +287,6 @@ def download_via_share(
     update_share_downloads(db, str(share.id))
 
     # ── Decrypt and stream ────────────────────────────────────────────────────
-    plaintext = _decrypt_file(file)
-    # ─────────────────────────────────────────────────────────────────────────
-
-    # Verify integrity
-    computed = hashlib.sha256(plaintext).hexdigest()
-    if computed != cast(str, file.sha256):
-        raise HTTPException(status_code=500, detail="INTEGRITY_FAILURE: file digest mismatch")
-
     watermark_str: Optional[str] = (
         f"{share.recipient}|{str(share.id)}|{datetime.now(timezone.utc).isoformat()}"
         if bool(share.watermark)
@@ -287,10 +298,26 @@ def download_via_share(
         "X-Watermark": watermark_str or "",
         "X-SHA256": cast(str, file.sha256),
     }
+    media_type = cast(str, file.mime_type) or "application/octet-stream"
+
+    dek_blob = cast(Optional[str], file.dek_wrapped)
+    if dek_blob and unpack_dek_blob(dek_blob)[2]:
+        ciphertext = get_file_bytes(cast(str, file.stored_name))
+        _dek, _nonce, _ = unpack_dek_blob(dek_blob)
+        return StreamingResponse(
+            decrypt_chunked_generator(ciphertext, _dek),
+            media_type=media_type,
+            headers=headers,
+        )
+
+    plaintext = _decrypt_file(file)
+    computed = hashlib.sha256(plaintext).hexdigest()
+    if computed != cast(str, file.sha256):
+        raise HTTPException(status_code=500, detail="INTEGRITY_FAILURE: file digest mismatch")
 
     return Response(
         content=plaintext,
-        media_type=cast(str, file.mime_type) or "application/octet-stream",
+        media_type=media_type,
         headers=headers,
     )
 
@@ -359,25 +386,31 @@ def download_file(
         )
 
     # ── Decrypt and stream ────────────────────────────────────────────────────
-    plaintext = _decrypt_file(file)
-    # ─────────────────────────────────────────────────────────────────────────
+    headers = {
+        "Content-Disposition": f'attachment; filename="{cast(str, file.filename)}"',
+        "X-Watermark": f"{user_id}|{file_id}|{datetime.now(timezone.utc).isoformat()}",
+        "X-SHA256": cast(str, file.sha256),
+    }
+    media_type = cast(str, file.mime_type) or "application/octet-stream"
 
-    # Verify SHA-256 integrity before delivery
+    dek_blob = cast(Optional[str], file.dek_wrapped)
+    if dek_blob and unpack_dek_blob(dek_blob)[2]:
+        ciphertext = get_file_bytes(cast(str, file.stored_name))
+        _dek, _nonce, _ = unpack_dek_blob(dek_blob)
+        return StreamingResponse(
+            decrypt_chunked_generator(ciphertext, _dek),
+            media_type=media_type,
+            headers=headers,
+        )
+
+    plaintext = _decrypt_file(file)
     computed = hashlib.sha256(plaintext).hexdigest()
     if computed != cast(str, file.sha256):
         raise HTTPException(status_code=500, detail="INTEGRITY_FAILURE: file digest mismatch")
 
-    watermark = f"{user_id}|{file_id}|{datetime.now(timezone.utc).isoformat()}"
-
-    headers = {
-        "Content-Disposition": f'attachment; filename="{cast(str, file.filename)}"',
-        "X-Watermark": watermark,
-        "X-SHA256": cast(str, file.sha256),
-    }
-
     return Response(
         content=plaintext,
-        media_type=cast(str, file.mime_type) or "application/octet-stream",
+        media_type=media_type,
         headers=headers,
     )
 

@@ -48,8 +48,6 @@ services:
       context: .
       dockerfile: apps/ids-service/Dockerfile
     container_name: zt-ids
-    ports:
-      - "8007:8000"
     restart: unless-stopped
 
   auth-service:
@@ -57,8 +55,6 @@ services:
     container_name: zt-auth
     env_file:
       - .env
-    ports:
-      - "8001:8000"
     depends_on:
       - postgres
       - redis
@@ -68,8 +64,6 @@ services:
     container_name: zt-policy
     env_file:
       - .env
-    ports:
-      - "8002:8000"
     depends_on:
       - postgres
 
@@ -78,8 +72,6 @@ services:
     container_name: zt-file
     env_file:
       - .env
-    ports:
-      - "8003:8000"
     depends_on:
       - postgres
       - minio
@@ -89,8 +81,6 @@ services:
     container_name: zt-audit
     env_file:
       - .env
-    ports:
-      - "8004:8000"
     depends_on:
       - postgres
 
@@ -99,8 +89,6 @@ services:
     container_name: zt-alert
     env_file:
       - .env
-    ports:
-      - "8006:8000"
     depends_on:
       - postgres
 
@@ -109,8 +97,6 @@ services:
     container_name: zt-risk
     env_file:
       - .env
-    ports:
-      - "8005:8000"
     depends_on:
       - postgres
       - redis

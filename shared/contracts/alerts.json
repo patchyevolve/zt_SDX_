@@ -4,8 +4,13 @@
     "type": "string",
     "severity": "LOW | MEDIUM | HIGH | CRITICAL",
     "actor": "string",
+    "user_id": "string",
     "score_delta": "number",
     "details": "string",
+    "message": "string",
+    "event": "string",
+    "ip": "string",
+    "recommended_action": "string",
     "created_at": "datetime"
   }
 }

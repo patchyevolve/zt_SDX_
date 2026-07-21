@@ -35,6 +35,7 @@ class Settings:
     WORKER_URL = required("WORKER_URL")
 
     JWT_SECRET = required("JWT_SECRET")
+    JWT_SECONDARY_SECRET = os.getenv("JWT_SECONDARY_SECRET")
     JWT_ALGORITHM = required("JWT_ALGORITHM")
     JWT_EXPIRE_MINUTES = os.getenv("JWT_EXPIRE_MINUTES", "15")
 

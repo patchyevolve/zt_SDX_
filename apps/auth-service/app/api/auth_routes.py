@@ -36,6 +36,15 @@ def register(
     department: str,
     db: Session = Depends(get_db),
 ):
+    # Bootstrap guard: once a SUPER_ADMIN exists,
+    # all subsequent registrations must go through the admin provision flow.
+    existing_admin = db.query(User).filter(User.role == "SUPER_ADMIN").first()
+    if existing_admin:
+        raise HTTPException(
+            status_code=403,
+            detail="Bootstrap already complete. Use an admin session to provision new users.",
+        )
+
     existing = get_user_by_email(db, email)
     if existing:
         raise HTTPException(status_code=400, detail="Email already registered")
@@ -58,7 +67,7 @@ def register(
 
 
 @router.post("/login")
-async def login(
+def login(
     request: Request,
     email: str,
     password: str,
@@ -105,7 +114,7 @@ async def login(
 
         # Report LOGIN_FAILED to risk-service (fire-and-forget)
         try:
-            await score_login_event(
+            score_login_event(
                 user_id=str(user.id),
                 event="LOGIN_FAILED",
                 ip=request.client.host if request.client else None,
@@ -165,7 +174,7 @@ async def login(
         device_trust_score = 40.0  # no fingerprint = unknown device
 
     try:
-        risk_result = await score_login_event(
+        risk_result = score_login_event(
             user_id=str(user.id),
             event=risk_event_type,
             ip=client_ip,
@@ -232,10 +241,11 @@ async def login(
         rdb.setex(f"otp_access:{challenge_id}", otp_ttl, access_token)
         rdb.setex(f"otp_refresh:{challenge_id}", otp_ttl, refresh_token)
 
+        logger.info(f"OTP for {user.email}: {otp} (challenge {challenge_id})")
+
         return {
             "otp_required": True,
             "challenge_id": challenge_id,
-            "otp": otp,  # Demo only — production sends via email/SMS
             "expires_in_seconds": otp_ttl,
             "risk_score": login_risk,
             "risk_level": risk_result.get("level", "LOW"),
@@ -363,6 +373,32 @@ def refresh_token(
         "token_type": "bearer",
         "expires_in": 900,
     }
+
+
+@router.post("/logout-by-refresh")
+def logout_by_refresh(
+    refresh_token: str,
+    db: Session = Depends(get_db),
+):
+    """Logout using a refresh token instead of a Bearer token.
+    
+    Used by the gateway when the access token has already expired.
+    """
+    from app.models.session import Session as SessionModel
+
+    refresh_hash = hashlib.sha256(refresh_token.encode()).hexdigest()
+    user_id: Optional[str] = cast(Optional[str], rdb.get(f"refresh:{refresh_hash}"))
+
+    if not user_id:
+        raise HTTPException(status_code=401, detail="Invalid or expired refresh token")
+
+    rdb.delete(f"refresh:{refresh_hash}")
+    rdb.setex(f"revoked_user:{user_id}", 900, "1")
+
+    db.query(SessionModel).filter(SessionModel.user_id == user_id).delete()
+    db.commit()
+
+    return {"message": "Logged out successfully"}
 
 
 @router.post("/provision")
@@ -571,3 +607,21 @@ def set_user_org(
     setattr(user, "org_id", org_id)
     db.commit()
     return {"id": str(user.id), "org_id": org_id}
+
+
+@router.patch("/users/{user_id}/risk-score")
+def update_user_risk_score(
+    user_id: str,
+    risk_score: int,
+    db: Session = Depends(get_db),
+):
+    """Update a user's risk score. Called by risk-service after scoring events."""
+    from app.services.user_service import update_user_risk_score
+    user = update_user_risk_score(db, user_id, risk_score)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    return {
+        "id": str(user.id),
+        "email": user.email,
+        "risk_score": user.risk_score,
+    }

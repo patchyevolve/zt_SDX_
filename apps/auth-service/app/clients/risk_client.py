@@ -8,7 +8,7 @@ logger = logging.getLogger(__name__)
 RISK_URL = os.getenv("RISK_URL", "http://risk-service:8000")
 
 
-async def score_login_event(
+def score_login_event(
     user_id: str,
     event: str,
     ip: str | None = None,
@@ -22,15 +22,6 @@ async def score_login_event(
     is_rooted: bool = False,
     token: str | None = None,
 ) -> dict:
-    """
-    Send a login-related telemetry event to risk-service.
-
-    Called on: LOGIN_FAILED, LOGIN_SUCCESS, NEW_DEVICE_LOGIN, OTP_FAILED
-
-    Returns the risk score result, or a safe default on failure (fail-open).
-    The auth-service uses the returned risk_score and recommended_action
-    to decide whether to allow, require MFA, or deny the login.
-    """
     payload = {
         "event": event,
         "user_id": user_id,
@@ -52,8 +43,8 @@ async def score_login_event(
         headers["Authorization"] = f"Bearer {token}"
 
     try:
-        async with httpx.AsyncClient(timeout=2.0) as client:
-            response = await client.post(
+        with httpx.Client(timeout=2.0) as client:
+            response = client.post(
                 f"{RISK_URL}/risk/score",
                 json=payload,
                 headers=headers,
@@ -62,7 +53,6 @@ async def score_login_event(
             return response.json()
     except Exception as exc:
         logger.warning(f"risk_client.score_login_event failed (fail-open): {exc}")
-        # Fail open — never block login due to risk-service outage
         return {
             "risk_score": 0,
             "level": "LOW",

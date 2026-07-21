@@ -37,6 +37,10 @@ class Settings:
     JWT_SECRET = required("JWT_SECRET")
     JWT_ALGORITHM = required("JWT_ALGORITHM")
 
+    # Key Encryption Key for envelope encryption
+    # 64 hex chars = 32 bytes = AES-256
+    FILE_KEK = os.getenv("FILE_KEK")
+
     # Upload constraints — read from env, with safe defaults
     MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "10240"))  # 10GB default
     ALLOWED_FILE_TYPES = os.getenv(

@@ -61,6 +61,12 @@ RULES = [
 
     # ── File rules ──────────────────────────────────────────────────────────
     {
+        "name": "file_activity",
+        "description": "Any recent file activity (upload, download, or share)",
+        "check": lambda v: v.rapid_download_count >= 1,
+        "score": 5,
+    },
+    {
         "name": "rapid_download_light",
         "description": "5–9 downloads in short window",
         "check": lambda v: 5 <= v.rapid_download_count < 10,

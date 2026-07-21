@@ -30,8 +30,8 @@ export const getUserRiskProfile = (user_id) => api.get(`/risk/user/${user_id}`);
 
 // ── Audit ──────────────────────────────────────────────────────────────────
 // GET /audit/events?limit=100&offset=0 → [{id, actor, action, resource, ip, hash, created_at}]
-export const getAuditEvents = (limit = 50, offset = 0) =>
-  api.get(`/audit/events?limit=${limit}&offset=${offset}`);
+export const getAuditEvents = (limit = 50, offset = 0, action = "", search = "") =>
+  api.get(`/audit/events?limit=${limit}&offset=${offset}${action ? `&action=${action}` : ""}${search ? `&search=${encodeURIComponent(search)}` : ""}`);
 
 // GET /audit/verify → {valid, total_logs, first_hash, last_hash}
 export const verifyAuditChain = () => api.get("/audit/verify");

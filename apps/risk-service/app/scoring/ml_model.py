@@ -32,7 +32,7 @@ class MLModel:
     Stage 2 of the scoring pipeline.
 
     Wraps an IsolationForest model. On day 1, no model file exists so it
-    returns a neutral score of 50. Once training/trainer.py runs and saves
+    returns 0.0 (low risk). Once training/trainer.py runs and saves
     a model, this class loads it from MinIO and uses it for real predictions.
 
     IsolationForest outputs:

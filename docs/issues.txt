@@ -1,0 +1,405 @@
+ZT-SDX Architectural Analysis
+
+GATEWAY-SERVICE LAYER (gateway-api)
+1.1 Lossy Request/Response Proxy Pattern
+
+
+
+Severity: High
+Affected Area: All gateway client modules (auth_client.py, file_client.py, policy_client.py, etc.)
+Root Cause: Every client module creates a new httpx.AsyncClient() per-call (no connection pooling or reuse). Combined with no retry logic, no circuit breaker, no fallback beyond "fail open."
+Technical Explanation: Each inbound request to gateway creates 1+N synchronous HTTP connections to backend services. Under load, the per-request connection churn will exhaust ephemeral ports and increase tail latency. The score_event calls in file upload/download have 2s timeout, creating a brittle chain: file operation depends on risk scoring depends on risk-service availability.
+Failure Scenario: Under 100+ RPS, gateway opens 300+ concurrent connections per second to backend services. With no pooling, TCP TIME_WAIT accumulation exhausts ports within minutes.
+Long-Term Consequence: Port exhaustion under moderate load; no resilience to backend degradation; no retry semantics mean transient failures become user-facing errors.
+Suggested Direction: Introduce a shared HTTP client pool (e.g., httpx.AsyncClient with connection limits and keepalive) per upstream service. Add circuit breaker pattern before gateway becomes the single point of cascading failure.
+Severity: Critical
+Affected Area: POST /auth/register and POST /policy/seed in gateway_routes.py:103-132
+Root Cause: Registration endpoint explicitly has no auth requirement for "initial platform setup." The seed endpoint has no rate limit or auth.
+Technical Explanation: A /auth/register endpoint with no authentication creates a persistent privilege escalation vector. Even if intended for first-time setup, there is no "already bootstrapped" guard. An attacker can re-register new SUPER_ADMIN accounts at any time.
+Failure Scenario: Post-deployment, any network-accessible actor can call POST /auth/register to create a new SUPER_ADMIN, gaining full system control.
+Long-Term Consequence: Complete compromise of the zero-trust security model. The system's entire authorization framework is undermined by a single unprotected endpoint.
+Suggested Direction: Implement a bootstrap completion flag (e.g., stored in Redis or DB on first successful registration). After bootstrap, all registration endpoints must require existing admin auth.
+Severity: Medium
+Affected Area: gateway_routes.py — devices (80-91), shares (370-377), files (304-309), orgs (508-509)
+Root Cause: Some gateway routes create raw httpx.AsyncClient inline (devices, shares list, users list) while others use dedicated client modules. Error handling varies: some raise HTTPException, some return raw dicts, some swallow exceptions silently.
+Technical Explanation: The device management endpoints (lines 70-91) and /shares list (615-625) bypass the client layer entirely, creating ad-hoc HTTP calls with inconsistent timeout and error handling. Some propagate errors as r.json(), others wrap them, others silently return empty arrays on failure (alerts endpoint, line 424).
+Failure Scenario: A partial failure in one backend service produces inconsistent API responses — some return 502/503, others return 200 with empty data, making frontend error handling unpredictable.
+Long-Term Consequence: Debugging production issues becomes extremely difficult because error semantics are non-uniform. Monitoring cannot distinguish "service unavailable" from "no data."
+Suggested Direction: Standardize all inter-service communication through a single resilient client layer with typed responses, consistent timeout/retry, and uniform error wrapping.
+Severity: Medium
+Affected Area: rate_limit.py:17-21
+Root Cause: The _rdb Redis client is created at module import time with no reconnection handling.
+Technical Explanation: If Redis restarts or the connection drops, the module-level _rdb instance will fail permanently. The check_rate_limit function does not catch Redis errors, meaning a Redis blip causes a 500 error on every rate-limited endpoint instead of fail-open.
+Failure Scenario: Redis OOM or restart causes all rate-limited endpoints (login, upload) to return 500 errors, blocking all user operations.
+Long-Term Consequence: An operational Redis issue causes a complete application outage for all authenticated operations, not just degraded rate limiting.
+Suggested Direction: Wrap rate-limit checks in try/except with fail-open behavior (allow on Redis failure). Use a connection pool with auto-reconnect or a Redis client wrapper that reconnects transparently.
+Severity: High
+Affected Area: auth_routes.py:226-233 — OTP generation and storage
+Root Cause: OTP is generated as random.randint(100000, 999999), stored as plaintext in Redis, and returned to the client in the login response under otp field with comment "Demo only."
+Technical Explanation: The OTP value is sent back to the frontend in the same HTTP response that indicates OTP is required. This means the "MFA" check is bypassable by simply reading the OTP from the login response. The otp field in the response is never removed in production.
+Failure Scenario: An attacker who can intercept network traffic (or a frontend bug that exposes response data) reads the OTP directly from the login response, completely defeating MFA.
+Long-Term Consequence: The entire MFA subsystem provides zero additional security because the challenge-response mechanism is short-circuited.
+Suggested Direction: The OTP must never be returned to the client. Use a separate delivery channel (email/SMS) and remove the otp field from the response entirely. The response should only indicate that MFA is required.
+Severity: Critical
+Affected Area: auth_routes.py:60-264 — the login route is defined as async def login but FastAPI calls score_login_event (an async function) via await. However, the route handler calls synchronous DB operations (SQLAlchemy) and Redis operations that block the event loop.
+Root Cause: Mixed sync/async within the same route handler. SQLAlchemy Session queries are synchronous blocking calls made inside an async def route, which blocks the async event loop.
+Technical Explanation: FastAPI async routes run on the main event loop. SQLAlchemy ORM calls like db.query(...).first() are blocking I/O operations. Under concurrent load, these will block the event loop, causing all concurrent requests to serialize behind DB queries. The Redis operations (rdb.get, rdb.setex) are also synchronous in a module that uses decode_responses=True, additionally blocking the event loop.
+Failure Scenario: Under 50 concurrent login attempts, the event loop becomes saturated with blocked DB/Redis calls. Response latency spikes from milliseconds to seconds. All services sharing the same Python process (if not using multiple workers) experience degraded performance.
+Long-Term Consequence: As user base grows, the auth-service becomes the performance bottleneck for the entire system. Every login/OTP/refresh call blocks the event loop, creating cascading latency across dependent services.
+Suggested Direction: Separate concerns: use sync route handlers for DB-heavy operations (FastAPI handles sync routes in thread pool), or use async SQLAlchemy (with asyncpg driver) and async Redis. The current mixed pattern is the worst of both worlds.
+Severity: High
+Affected Area: models/session.py:10-46 and auth_routes.py:322-324
+Root Cause: The Session model has user_id as a plain UUID column with no foreign key constraint. The logout endpoint bulk-deletes sessions by user_id, and user deletion doesn't cascade.
+Technical Explanation: Sessions are orphaned when users are deleted. The logout endpoint deletes ALL sessions for a user (bulk delete), but there is no mechanism to clean up sessions when users are deactivated, renamed, or removed by an admin.
+Failure Scenario: Admin deprovisions a user. The user's sessions remain in the DB. If the user ID is reused (UUID collision improbable but employee_code reuse possible), stale sessions could exist.
+Long-Term Consequence: The sessions table accumulates orphaned rows indefinitely, degrading query performance. No referential integrity means data corruption can go undetected.
+Suggested Direction: Add foreign key constraints with ON DELETE CASCADE. Implement session expiration as a DB constraint or periodic cleanup job.
+Severity: High
+Affected Area: auth_routes.py:320 — rdb.setex(f"revoked_user:{str(current_user.id)}", 900, "1")
+Root Cause: Token revocation only blacklists the user for 900 seconds (15 minutes) in Redis.
+Technical Explanation: After logout, the user ID is blacklisted in Redis for 15 minutes. Any valid JWT issued before logout remains usable after this window expires. The JWT itself has a configurable expiry (default 15 minutes), but refresh tokens last 8 hours.
+Failure Scenario: A user logs out (or is force-logged-out by admin after compromise). If the attacker already has the JWT, they can continue using it for the remainder of its validity period. The 15-minute revocation window doesn't cover the full token lifecycle.
+Long-Term Consequence: JWT revocation is inherently leaky. The 15-minute window is arbitrary and doesn't align with token expiry. Compromised tokens remain usable for too long.
+Suggested Direction: Implement a proper token blacklist with TTL matching the token's remaining validity. Or use JWT with very short expiry (1-5 min) and rely on refresh token rotation for session management. Consider using opaque session tokens stored in Redis instead of self-contained JWTs.
+Severity: High
+Affected Area: evaluator.py:29 — find_matching_policy(db, role) and policy_service.py:27-33
+Root Cause: Policy matching is a simple string equality on role against a single column. There is no concept of policy inheritance, role hierarchy, or context (org_id, department, time, location).
+Technical Explanation: The find_matching_policy function does a direct string match: Policy.role == role. This means each role must have exactly one policy. There is no:
+Role hierarchy (e.g., SUPER_ADMIN inherits from SECURITY_ADMIN)
+Org-scoped policies (all orgs share the same policy table)
+Resource-specific actions (UPLOAD vs DOWNLOAD aren't in the policy model)
+Time-based or location-based rules
+Failure Scenario: Two organizations need different risk thresholds for the same role (e.g., Org A has EMPLOYEE at 40, Org B needs EMPLOYEE at 25). Impossible with current model — the last seeded policy wins.
+Long-Term Consequence: Multi-tenant scaling requires a complete policy engine rewrite. The current model cannot support org-specific policies, policy versioning, or audit of policy changes.
+Suggested Direction: Redesign the policy model to support multi-tenancy (org_id scope), role hierarchy with inheritance, resource-action combinations, and structured condition expressions (not just risk_score_lt).
+Severity: Medium
+Affected Area: evaluator.py:8-46 — action parameter is received but never used in the evaluation logic
+Root Cause: The action parameter is passed through the API but the evaluation only checks resource (sensitivity), risk_score, and device_trusted.
+Technical Explanation: The policy model and evaluator don't distinguish between UPLOAD and DOWNLOAD actions. Both actions are treated identically. A role might need different thresholds for upload vs download, but the system cannot express this.
+Failure Scenario: A low-risk user should be able to upload INTERNAL files but not download SECRET files. The current system either blocks both or allows both, because action is never checked.
+Long-Term Consequence: As the system matures, the lack of action-aware policies forces either overly permissive or overly restrictive configurations, defeating the purpose of fine-grained access control.
+Suggested Direction: Add action to the Policy model as a filter dimension. The evaluator must match on both resource AND action.
+Severity: Low
+Affected Area: models/policy.py:28-30 — device_trusted is Boolean
+Root Cause: The policy model stores device_trust as a boolean but the upstream gateway evaluates device trust as a continuous score.
+Technical Explanation: The policy engine treats device trust as binary (trusted/untrusted). But upstream services compute device trust as a 0-100 score. The binary threshold is set by the policy (boolean), but the upstream decision of what counts as "trusted" is inconsistent.
+Long-Term Consequence: Device trust policies cannot express nuanced trust levels (e.g., VPN vs rooted device vs corporate laptop). Scaling authentication policies requires a more expressive model.
+Severity: Critical
+Affected Area: file_routes.py:85-97 and file_service.py:32 and worker-service/file_worker.py:86
+Root Cause: File is created with status "SCANNING" (file_service.py line 32) but route handler sets default status "QUARANTINED" (file_routes.py line 94) which is immediately overwritten by the worker's update_risk call.
+Technical Explanation: The upload route creates a file record with status="QUARANTINED" (line 94) but the create_file service function hardcodes status="SCANNING" (file_service.py:32). The route code never uses the status it passes. Meanwhile, the worker updates status via PATCH /{file_id}/risk. There is no serialization guarantee between the upload completing and the worker processing the queue message. If the worker runs before the DB commit completes, it may PATCH a non-existent file.
+Failure Scenario: If Redis queue is faster than DB commit, worker tries to update a file that doesn't exist yet. If two workers pick up the same job (Redis lpop is atomic but the pattern allows re-enqueue), duplicate status updates occur.
+Long-Term Consequence: File status becomes unreliable. Files can be stuck in "SCANNING" state if worker crashes mid-processing. No timeout mechanism exists to detect stuck files.
+Suggested Direction: Implement a state machine for file status with explicit transitions and idempotent worker operations. Add a TTL-based cleanup for files stuck in SCANNING state. Use a DB-level status constraint.
+Severity: High
+Affected Area: file_service.py:55-61 — delete_file only removes the DB record
+Root Cause: delete_file performs db.delete(file) and db.commit() but never calls minio_client.remove_object().
+Technical Explanation: When a file is deleted through the API, the database record is removed but the encrypted ciphertext remains in MinIO indefinitely. This creates an "undelete" vulnerability and storage waste.
+Failure Scenario: A user deletes a sensitive file. The DB record is gone, but the encrypted data remains in MinIO. An attacker who gains MinIO access can download the ciphertext. While encrypted, the DEK might be compromised separately.
+Long-Term Consequence: Orphaned encrypted files accumulate in MinIO, causing storage costs to grow unboundedly and creating data retention compliance violations.
+Suggested Direction: Implement cascade delete: remove from MinIO before or after DB deletion (with compensation transaction). Add a garbage collector for orphaned MinIO objects.
+Severity: Medium
+Affected Area: file_routes.py:362-382 and file_routes.py:271-295 — _decrypt_file returns full bytes, Response(content=plaintext) loads entire file
+Root Cause: Despite implementing chunked encryption for large files, the decryption and delivery still reads the entire file into memory as a single bytes object.
+Technical Explanation: The _decrypt_file helper (line 395) calls get_file_bytes which reads the entire ciphertext from MinIO into memory, then decrypts the entire thing into a single plaintext bytes object. The Response constructor takes the full content=plaintext. For a 10GB file, this requires 20GB+ of RAM (ciphertext + plaintext).
+Failure Scenario: A user uploads a 5GB video file. The file service OOMs during download because it tries to load 5GB encrypted + 5GB decrypted content simultaneously.
+Long-Term Consequence: The service has a hard limit on file size determined by available RAM, not by the stated 10GB MAX_UPLOAD_MB limit. Any file approaching available RAM will crash the service.
+Suggested Direction: Implement true streaming decryption and streaming responses (Starlette's StreamingResponse with an async generator that reads, decrypts, and yields chunks).
+Severity: Medium
+Affected Area: file_routes.py:275-276 and 366-368
+Root Cause: The integrity check computes SHA-256 over the full plaintext, which means the entire file must be decrypted before delivery can begin. There's no per-chunk integrity verification.
+Technical Explanation: The current flow: decrypt entire file → compute SHA-256 → compare with stored hash → return response. For large files, the user waits for full decryption + hashing before receiving any bytes. Additionally, if the file is corrupted at the storage layer, the user only discovers this after the entire download time.
+Failure Scenario: A 4GB file with a single corrupted byte at position 10 will decrypt successfully (GCM detects corruption at decryption time, not at SHA time), but the SHA check fails after 4GB is decrypted. User wasted bandwidth and time.
+Long-Term Consequence: Poor UX for large files. GCM authentication tag already ensures integrity; the SHA-256 verification is redundant for authenticated encryption. If SHA-256 is needed for compliance, use it as a streaming verification.
+Suggested Direction: Deliver the decrypted file as a streaming response with inline integrity verification. Let the GCM authentication tag serve as the integrity guarantee during delivery; SHA-256 can be computed asynchronously as a background verification.
+Severity: Critical
+Affected Area: models/file.py:52-55 — dek_wrapped column stores base64-encoded DEK
+Root Cause: The comment says "In production this would be RSA-OAEP(KEK_pub, DEK)" but the current implementation stores the DEK as base64(nonce + dek) for small files and base64("CHUNKED:" + dek) for large files — i.e., the DEK is effectively plaintext.
+Technical Explanation: The DEK (Data Encryption Key) is stored in the same database as the file metadata, protected only by the same DB access controls. If the database is compromised, the attacker can decrypt all files. The "envelope" in "envelope encryption" is missing — there is no Key Encryption Key (KEK). The comment acknowledges this but the implementation doesn't address it.
+Failure Scenario: A SQL injection vulnerability in any service gives the attacker access to dek_wrapped. Combined with MinIO access, all files are decryptable.
+Long-Term Consequence: The entire file encryption system provides no meaningful protection against DB compromise. The zero-trust property is violated — encryption keys and ciphertext are accessible through the same attack vector.
+Suggested Direction: Implement proper envelope encryption with a KEK stored outside the application (HSM, KMS, or at minimum an environment variable that's separate from the DB credentials). The dek_wrapped should be encrypted with the KEK.
+Severity: Low
+Affected Area: minio_client.py (Minio SDK) and storage.py (boto3 SDK)
+Root Cause: Two separate MinIO client implementations exist — one using the official Minio Python SDK, one using boto3 S3-compatible API.
+Technical Explanation: minio_client.py handles actual file upload/download operations. storage.py uses boto3 exclusively for bucket creation (ensure_bucket). This creates two different code paths accessing the same storage backend, with different connection management, error handling, and configuration.
+Failure Scenario: boto3's S3-compatible API may behave differently from Minio SDK for certain edge cases (bucket exists checks, ACL settings). An authentication change in MinIO configuration might affect one client but not the other.
+Long-Term Consequence: Maintaining two storage client implementations doubles the maintenance burden and increases the surface area for misconfiguration.
+Suggested Direction: Consolidate to a single MinIO client library. Use the Minio SDK for all operations (it already supports bucket creation).
+Severity: Medium
+Affected Area: audit_service.py:67-112 — verify_chain loads and iterates ALL audit logs
+Root Cause: Chain verification queries AuditLog.query...order_by(AuditLog.created_at.asc()).all(), loading every log entry into memory.
+Technical Explanation: As the audit log grows, this query will consume unbounded memory and take progressively longer. With even 100K entries, this query becomes impractical. The chain verification also iterates sequentially, making it O(n) in both memory and time.
+Failure Scenario: After 6 months of production, the audit table has 500K rows. The verify endpoint times out (30s FastAPI default) or OOMs the service.
+Long-Term Consequence: The audit chain integrity verification becomes unusable. The security team cannot practically verify the audit log, defeating the purpose of the cryptographic chain.
+Suggested Direction: Implement verification using batched/streamed processing with memory limits. Or use a Merkle-tree approach where only the root hash needs verification, with incremental verification per new entry. Add database-level time-bounded verification windows.
+Severity: High
+Affected Area: chain.py:4-23 — compute_hash uses only prev_hash|actor|action|resource|ip|result
+Root Cause: The hash input does not include a timestamp, sequence number, or nonce.
+Technical Explanation: Because there's no timestamp or sequence number in the hash input, two identical events (same actor, action, resource, ip, result) produce the same hash. An attacker who can modify the database could:
+Reorder events without detection (hash chain only validates prev_hash linkage, not order)
+Duplicate a valid event entry by copying an existing row (same hash content)
+The chain only detects DELETE or MODIFY, not REORDER or DUPLICATE
+Failure Scenario: An attacker with DB access deletes 10 audit entries. The chain breaks at the deletion point. However, if they delete 10 entries at the end of the chain and the last valid entry's prev_hash matches the new last entry, the chain still validates.
+Long-Term Consequence: The audit chain provides only insertion integrity, not ordering or completeness guarantees. This may not meet regulatory requirements for tamper-evident audit logs.
+Suggested Direction: Include a monotonically increasing sequence number and ISO timestamp in the hash payload. Consider using a Merkle tree or blockchain-style linked timestamping instead of a simple hash chain.
+Severity: Medium
+Affected Area: All audit log calls across services (gateway, risk, worker)
+Root Cause: The audit client (audit_client.py in risk-service, audit_client.py in gateway) wraps calls in try/except with no retry or backup mechanism.
+Technical Explanation: Audit events are fire-and-forget. If the audit-service is unavailable, the event is silently dropped. The calling service continues without recording the audit trail. There is no local buffering or event sourcing.
+Failure Scenario: During a deployment of audit-service, 5 minutes of FILE_UPLOAD, FILE_DOWNLOAD, and SHARE_CREATED events are lost. Compliance audit finds a gap in the audit trail.
+Long-Term Consequence: The audit log has gaps that may be invisible to operators. Non-repudiation is compromised. Regulatory non-compliance.
+Suggested Direction: Implement at-least-once delivery semantics using an outbox pattern: write audit events to a local queue/table first, then forward to audit-service asynchronously with retry. The gateway should not consider a file operation "complete" until the audit event is durably stored.
+Severity: High
+Affected Area: store.py:32-63 — get method prioritizes Redis, falls back to Postgres
+Root Cause: The get method reads the Redis cache (TTL 1 hour) before the Postgres persistence. The save method writes to both, but the TTL means two different users' operations can observe different state depending on Redis hit rate.
+Failure Scenario: User risk score drops suddenly after idle periods because the feature vector regresses to an earlier state. This could cause a user to bypass risk-based MFA despite accumulating risk indicators.
+Long-Term Consequence: The risk score is unreliable for security decisions. Users can "reset" their risk score by waiting for the Redis TTL to expire and then performing an action.
+Suggested Direction: Postgres should be the source of truth. Redis should be a write-through cache that's always consistent with Postgres. The read path should always read from Postgres or validate cache freshness against Postgres.
+Severity: Critical
+Affected Area: risk_service.py:37-72 — process_event method
+Root Cause: Multiple concurrent requests for the same user_id will read, modify, and write feature vectors concurrently with no locking.
+Failure Scenario: Rapid file uploads from a single user undercount the rapid_download_count feature. The anomaly detector never fires for bulk exfiltration because the counter is systematically undercounted. Security team misses a real exfiltration attempt.
+Long-Term Consequence: All accumulated feature counters are unreliable under concurrent access. The risk scoring pipeline fails under throughput, which is precisely when it should be most sensitive.
+Suggested Direction: Implement pessimistic locking on the user's feature vector (Redis lock with TTL), or use atomic Redis operations (sorted sets, counters) for feature accumulation instead of read-modify-write. Use Redis INCR for counters and only use Postgres for checkpointing.
+Severity: High
+Affected Area: trainer.py:44-93 — train method
+Root Cause: The training pipeline uses ALL historical feature vectors indiscriminately, including data from after the scoring entity's knowledge cutoff.
+Failure Scenario: A brute force attack happens in week 1. By week 10, this pattern has been observed 10,000 times and the IsolationForest considers it normal. A second brute force attack goes undetected by the ML model.
+Long-Term Consequence: The ML model's detection effectiveness degrades over time as anomalous patterns become part of the training data. Without anomaly drift detection, the model becomes progressively blinder.
+Suggested Direction: Implement time-based training windows (e.g., only train on last N days). Use incremental learning or periodic model decay. Implement model performance monitoring that compares detection rates over time.
+Severity: Low
+Affected Area: ml_model.py:79-81 — normalization formula
+Root Cause: The normalization formula 1.0 - (raw_score + 0.5) with min(1.0, max(0.0, normalised)) can produce negative values for very anomalous inputs.
+Technical Explanation: IsolationForest decision_function returns values that can go well below -0.5 for extreme outliers. The formula raw_score = -0.8 gives normalised = 1.0 - (-0.8 + 0.5) = 1.3, which is clamped to 1.0. This compresses the detection range: the model cannot distinguish between "anomalous" and "extremely anomalous," reducing the effective scoring granularity.
+Failure Scenario: Severe outlier detection is compressed to the same score as moderate outliers, reducing the risk service's ability to triage between a script kiddie and an APT.
+Long-Term Consequence: The ML component of the hybrid score has limited dynamic range, making the rule engine the dominant scoring factor in all cases. The ML investment provides minimal value.
+Severity: Medium
+Affected Area: rules.py:113-132 — scoring simply sums all matching rule scores
+Root Cause: Rules are additive independent checks. There are no interaction effects, conditional multipliers, or decay functions.
+Technical Explanation: The score is min(sum(all_fired_rule_scores), 100). This has several problems:
+A user who triggers "impossible_travel" (35pts) + "new_device" (20pts) = 55, which is the same as a user who just has 11 failed logins.
+No decay: a failed login from 2 hours ago counts the same as one from 5 minutes ago (within the 1-hour window that the feature extractor tracks).
+The 100 cap means once you trigger 3+ high-value rules, additional behavioral indicators don't matter.
+Failure Scenario: A legitimate user travels internationally (triggers impossible_travel) and uses a new device (new_device). Their score is 55 — HIGH. A malicious insider who triggers 10 failed logins + 10 downloads + 3 policy violations also scores 100. The system cannot distinguish between high-signal and high-noise risk.
+Long-Term Consequence: The rule engine has limited expressiveness for modeling sophisticated risk scenarios. Threshold tuning becomes a global sensitivity problem with no per-indicator granularity.
+Severity: High
+Affected Area: file_worker.py:109-121 — run() function uses time.sleep(2) polling with synchronous requests library
+Root Cause: All HTTP calls (score_file_event, get_file_content, update_risk, log, create_alert) use the synchronous requests library in a single-threaded loop.
+Technical Explanation: The worker loops forever: lpop → process_job → time.sleep(2). Each process_job makes 3-5 sequential synchronous HTTP calls. If any of these calls hang (e.g., slow response from file-service for large file content), the entire worker blocks. No other jobs can be processed.
+Failure Scenario: A 10GB file takes 60 seconds to fetch from file-service. During this minute, 30 other DLP scan jobs are queued in Redis but not processed. Users see files stuck in SCANNING state for minutes.
+Long-Term Consequence: Under load, the single-threaded poll loop becomes the bottleneck for all post-upload processing. Adding more worker instances helps linearly but at high infra cost.
+Suggested Direction: Use asyncio for concurrent job processing (asyncio.Queue + worker pool). Or use a proper message broker (RabbitMQ, Redis Streams with consumer groups) instead of a simple list. Implement back-pressure signaling.
+Severity: Critical
+Affected Area: redis_queue.py:25-33 — dequeue uses lpop which is destructive
+Root Cause: The Redis list (file_jobs) is used as a simple queue with lpop. Once popped, the job is gone. If the worker crashes during processing, the job is permanently lost.
+Technical Explanation: The pattern job = dequeue() (which calls lpop) followed by process_job(job) has a crash window between pop and completion. If the worker dies after lpop but before update_risk completes, the file remains in SCANNING state forever. There is no dead-letter queue, no retry mechanism, no visibility timeout.
+Failure Scenario: A worker OOMs while scanning a large file. The job is lost. The file is permanently stuck in SCANNING. The user sees "DLP scan queued" but the status never changes. No alarm is raised.
+Long-Term Consequence: Unprocessed jobs accumulate silently. Manual intervention required to fix stuck files. The system has no reliable processing guarantee.
+Suggested Direction: Use Redis Streams with consumer groups for at-least-once delivery with manual acknowledgment. Implement a dead-letter queue and failed-job visibility. Add a periodic sweep for files stuck in SCANNING.
+Severity: Medium
+Affected Area: scanner.py:30-47 — scan_content returns binary clean/matches with no scoring
+Root Cause: All DLP pattern matches are treated identically. A single PAN match triggers the same +60 point penalty as 100 AADHAAR matches + 50 API key matches.
+Technical Explanation: The scanner reports matches = [{pattern, description, count}] but the worker uses a binary not dlp_clean check that applies a flat +60 score penalty regardless of the number or severity of matches.
+Failure Scenario: A document with a single false positive PAN match (e.g., "4111111111111111" in test data) gets the same QUARANTINED status as a document with 1000 real credit card numbers.
+Long-Term Consequence: High false positive rate for DLP because the system cannot distinguish between low-severity and high-severity matches. Security teams will either ignore DLP alerts or disable auto-quarantine.
+Suggested Direction: Implement weighted scoring per pattern type (e.g., AADHAAR=30, PAN=25, API_KEY=15). Use cumulative match count with diminishing returns. Allow configurable thresholds for quarantine vs. warn.
+Severity: High
+Affected Area: client.js:15-40 — axios interceptor
+Root Cause: Multiple concurrent requests hitting 401 simultaneously all attempt to refresh the token, and the first one that succeeds updates token storage. There is no synchronization.
+Failure Scenario: Loading the dashboard page triggers 5 parallel API calls (files, alerts, audit, risk profiles, user info). All 5 fail with 401, all 5 try to refresh, and the user is logged out on every page load when the token is near expiry.
+Long-Term Consequence: Poor UX with frequent unintended logouts. Race conditions are non-deterministic and hard to reproduce.
+Suggested Direction: Implement a token refresh mutex — queue concurrent refresh requests and only send one. When the refresh completes, resolve all queued requests with the new token.
+Severity: Low
+Affected Area: AuthContext.jsx:36-41 and client.js interceptor
+Root Cause: Risk score is captured at login time and stored as user_meta in localStorage. Subsequent /me calls don't update risk metadata.
+Technical Explanation: The signIn function stores {risk_score, risk_level} in localStorage. The AuthProvider useEffect merges this with /me response data. But risk score changes over time (new device, failed logins, file uploads). The frontend never refreshes the risk score from the server.
+Long-Term Consequence: The dashboard shows stale risk scores. Users see outdated risk levels. Admin decisions based on displayed risk scores may be incorrect.
+Suggested Direction: The risk score should be fetched live from the /me endpoint (which should include risk_score) or from the risk service directly. Remove user_meta from localStorage.
+Severity: Medium
+Affected Area: Files.jsx:212-214 — share link URL construction
+Root Cause: The share link is constructed using window.location.origin, which in production might not match the actual API endpoint.
+Technical Explanation: The frontend constructs share URLs as ${window.location.origin}/api/shares/${share_token}. This hardcodes the frontend origin. In production, the API may be on a different domain/subdomain. The share link will be broken.
+Failure Scenario: Frontend at https://app.company.com constructs share link as https://app.company.com/api/shares/abc123. The API is at https://api.company.com/api/shares/abc123. The share link returns 404.
+Long-Term Consequence: All shared links are broken in production. External recipients cannot download shared files.
+Suggested Direction: The share link URL should be returned from the server (which knows its own public URL) or should be configurable via environment variable.
+Severity: Medium
+Affected Area: main.jsx — entire app rendered without error boundary
+Root Cause: ReactDOM.createRoot renders the component inside and with no React error boundary wrapping.
+Technical Explanation: If any component throws during render (e.g., a null reference in user data, a malformed API response), the entire React tree unmounts and the user sees a white screen. There is no fallback UI.
+Failure Scenario: A corrupted user_meta in localStorage causes AuthContext to crash during rendering. All pages are white. User cannot even reach login because the app errors before any route matching.
+Long-Term Consequence: Single unhandled exception takes down the entire SPA. Users with corrupted local state are stuck until they manually clear localStorage.
+Suggested Direction: Add an error boundary at the top level of the component tree to catch rendering errors and show a recovery UI (e.g., "Something went wrong — please reload").
+Severity: Critical
+Affected Area: All services — all use JWT_SECRET from .env
+Root Cause: Every service shares the same JWT_SECRET for signing and verifying tokens.
+Technical Explanation: The auth-service signs JWTs with JWT_SECRET. The gateway, risk-service, and potentially other services verify JWTs using the same secret. There is no service-specific key, no key rotation mechanism, and no key ID (kid) in the JWT header.
+Failure Scenario: Compromise of any service (e.g., a RCE in file-service's decryption endpoint) leaks the JWT_SECRET from that service's environment. The attacker can forge tokens for any user, including SUPER_ADMIN.
+Long-Term Consequence: The entire system's authentication rests on a single shared secret. Key rotation requires coordinated restarts of all services. There is no defense in depth.
+Suggested Direction: Implement service-specific keys for inter-service communication. Use different keys for user tokens vs service tokens. Implement key rotation with kid header support.
+Severity: High
+Affected Area: All inter-service communication (HTTP)
+Root Cause: All services communicate over plain HTTP on the Docker network with no transport security.
+Technical Explanation: Every internal URL uses http://service-name:8000. There is no TLS, no mutual authentication, no network policy enforcement. Any compromised container can impersonate any service.
+Failure Scenario: An attacker compromises the worker-service (which has no API, making it harder to detect). From the worker, they can call POST /auth/register on auth-service, or PATCH /files/{id}/risk on file-service, or any other internal endpoint.
+Long-Term Consequence: The internal network is a trust zone. A single container compromise gives full lateral movement to all services. The zero-trust principle is violated at the infrastructure level.
+Suggested Direction: Implement mTLS between services (e.g., with Istio/Linkerd service mesh, or at minimum a sidecar proxy). Use network policies to restrict cross-service communication to only required ports and paths.
+Severity: Medium
+Affected Area: Multiple files — ids_shield.py:24, worker-service/clients/file_client.py:3, worker-service/clients/risk_client.py:3, auth-service/clients/risk_client.py:8
+Root Cause: Some services hardcode upstream URLs (e.g., IDS_URL = "http://ids-service:8000") instead of reading from environment configuration.
+Failure Scenario: The IDS service is moved to a different host/port for scaling. The gateway hardcodes http://ids-service:8000 and cannot reach it until code is redeployed.
+Long-Term Consequence: Configuration drift. Some services respect environment, others don't. Debugging connectivity issues requires reading source code, not just env files.
+Suggested Direction: All service URLs must come from environment configuration. Consolidate URL resolution into a single pattern across all services.
+Severity: Medium
+Affected Area: risk-service/core/db.py:18-20 — pool_size=5, max_overflow=10 vs other services
+Root Cause: The risk-service configures explicit connection pooling while other services (auth, file, policy, audit) use SQLAlchemy's default pool (which is 5 pool_size + 10 overflow depending on dialect).
+Technical Explanation: Different services have different pool configurations. Under concurrent load, some services may exhaust their connection pool while others have excess capacity. The pooled connections are not coordinated with the number of uvicorn workers.
+Failure Scenario: Under 20 concurrent scoring requests, risk-service exhausts its 5+10=15 connection pool. The 16th request hangs waiting for a connection. Meanwhile, auth-service with default pool handles the load fine.
+Long-Term Consequence: Scaling requires per-service connection pool tuning. Connection pool exhaustion is a common source of hard-to-diagnose latency spikes.
+Suggested Direction: Standardize pool configuration based on expected load and uvicorn worker count. Add pool monitoring and connection timeout configurations.
+Severity: Medium
+Affected Area: docker-compose.yml — all services expose ports on 0.0.0.0
+Root Cause: Every service has ports: mapping exposing its internal port to the host. Services that should only be accessed via gateway (file-service, policy-service, audit-service, etc.) are directly accessible.
+Technical Explanation: The gateway should be the only entry point for external traffic. But all services publish their ports to 0.0.0.0:8000-8007. An attacker who discovers the direct address of auth-service:8001 can bypass the gateway and its IDS shield, rate limiting, and RBAC.
+Failure Scenario: An internal tool or compromised container connects directly to http://auth-service:8001/auth/register (no auth required), creating unauthorized admin accounts.
+Long-Term Consequence: The gateway's security controls are bypassable. The zero-trust perimeter is illusory.
+Suggested Direction: In docker-compose, remove ports: from internal services (or bind only to internal networks). The gateway should be the only service with published ports. Use Docker networks to restrict inter-service communication.
+Severity: High
+Affected Area: Auth-service User.risk_score column, risk-service RiskProfile.risk_score, JWT claims risk_score
+Root Cause: User risk score is stored in at least three places with different update frequencies and no synchronization.
+Failure Scenario: A user's behavior causes their risk score to go from 10 to 85 between login and a file upload. The JWT still says 10. The gateway uses the live risk_service score (85), so the policy correctly blocks. But the audit log may record the JWT score, creating a compliance discrepancy.
+Long-Term Consequence: Unreliable risk score provenance in audit records. Future features that rely on the User.risk_score column will get stale data. The system has no "source of truth" for risk.
+Suggested Direction: Designate a single source of truth for risk score (risk-service). Remove risk_score from the User model and JWT claims. Require all risk decisions to query risk-service in real-time, or implement a push-based update from risk-service to auth-service.
+Severity: High
+Affected Area: Multiple gateway routes that call auth_client.me(token) to get user and then use user.get("org_id")
+Root Cause: Org ID is embedded in the JWT at login time but can be stale if admin assigns user to org after login.
+Technical Explanation: Several gateway endpoints call auth_client.me(token) to get fresh user data (and org_id), while others (like file upload at line 218) use the JWT's user.get("org_id"). The code comments acknowledge this (line 441: "Always re-fetch to get latest org_id — JWT may be stale"), but many endpoints still rely on JWT data.
+Failure Scenario: An admin creates an org and immediately provisions a user. The user's JWT still has org_id: null. The user uploads a file; user.get("org_id") returns null. The file is created with no org association and cannot be found by org-scoped queries.
+Long-Term Consequence: Data integrity issues where files become orphaned from orgs. Multi-tenant isolation failures because org_id is inconsistently resolved.
+Suggested Direction: Always fetch fresh user data from auth-service for org_id resolution. Never trust org_id from JWT claims for authorization decisions. Implement a caching layer with invalidation on org assignment.
+Severity: High
+Affected Area: Entire system — no trace context propagation
+Root Cause: No OpenTelemetry, Zipkin, or any distributed tracing headers are propagated between services.
+Failure Scenario: A user reports "upload failed with error X." Operations team must check 7+ different log streams, correlate by timestamp (± seconds), and manually piece together the request flow. Root cause analysis takes hours.
+Long-Term Consequence: MTTR (Mean Time to Resolve) is extremely high. Production debugging is impractical. Performance bottleneck identification is impossible.
+Suggested Direction: Implement distributed tracing (OpenTelemetry) with trace context propagation via HTTP headers. Add a unique request ID at the gateway that's forwarded to all downstream calls. Structured logging with trace_id in every log entry.
+Confidence: High
+
+MOST DANGEROUS ARCHITECTURAL RISKS
+These are the highest-impact systemic problems ranked by their potential to cause catastrophic failure, security compromise, or complete architectural collapse.
+R1. Bootstrap Endpoint with No Guard → Complete System Compromise
+The /auth/register endpoint has no authentication and no "already bootstrapped" check. Any network-accessible actor can create a SUPER_ADMIN account at any time. This single vulnerability undermines the entire zero-trust security model. The system's authentication, authorization, and access control all derive from the role system that this endpoint bypasses.
+R2. DEK Stored as Plaintext in Database → Encryption Provides No Protection
+The Data Encryption Key is base64-encoded and stored in the same database as file metadata. The "envelope encryption" comment acknowledges the need for KEK wrapping but it's not implemented. A DB compromise (SQL injection, credential leak) grants access to all encryption keys. Combined with MinIO access (same credentials pattern), all files can be decrypted. The entire file encryption system provides only the illusion of security.
+R3. OTP MFA Is Completely Bypassable
+The One-Time Password is returned in the login API response body. The "MFA" step can be bypassed by reading the OTP from the response. This means the risk-based MFA subsystem provides zero additional security. Any security investment in the risk scoring pipeline that leads to an "MFA_REQUIRED" decision is wasted — the MFA is trivially skippable.
+R4. Shared JWT Secret with No Rotation → Single Point of Cryptographic Failure
+Every service shares the same JWT_SECRET. Compromise of any service leaks the secret. There's no key ID, no key rotation, no service-specific keys. An attacker with the JWT_SECRET can forge tokens for any user identity. Combined with R1, this creates a privilege escalation path from any service compromise to full system control.
+R5. Async/Sync Meltdown in Auth-Service
+The login route is declared async def but makes synchronous SQLAlchemy calls that block the async event loop. Under concurrent load, the auth-service serializes all requests behind DB operations. Added Redis calls (also synchronous) amplify the blockage. This is the performance bottleneck that will fail first under production load, and it's the most critical path (authentication).
+R6. Feature Vector Lost Updates Enable Risk Score Manipulation
+The risk scoring pipeline has no concurrency control on per-user feature vectors. Concurrent operations from the same user cause lost updates in accumulated counters (rapid_download_count, denied_attempts, failed_logins_1h). Users can bypass risk detection by performing actions rapidly. The anomaly detection system is systematically blind during high-throughput scenarios — exactly when it needs to be most sensitive.
+R7. At-Most-Once Job Processing with No Recovery
+The worker queue uses destructive lpop (at-most-once semantics) with no acknowledgment, no retry, no dead-letter queue. Worker crashes permanently lose jobs. Files remain stuck in "SCANNING" state indefinitely. There's no cleanup mechanism for stuck files. This means a significant percentage of uploaded files may never become available — and neither users nor operators are alerted.
+R8. Direct Internal Service Exposure Bypasses All Gateway Security
+All services expose ports to the Docker host network. Internal services are directly reachable, bypassing the gateway's rate limiting, IDS shield, RBAC, and request validation. The security perimeter exists only in the gateway's middleware stack, which is trivially bypassable via direct service access.
+
+
+Close
+
+
+
+ZT-SDX Architectural Analysis Report
+1. CNNFOLE Integration — Dead-Code Architecture (CRITICAL)
+The Gap
+The IDS service at apps/ids-service/main.py:24 hardcodes:
+sys.path.insert(0, "/home/daksh/working/hackathon/zt-SDX/CNNFOLE/ai-architecture")
+The Dockerfile at apps/ids-service/Dockerfile:14 copies:
+COPY CNNFOLE /cnnfole
+Result: The hardcoded host-absolute path doesn't exist inside the container. The import at L65–66 silently fails, _engine stays None, and the service falls through to L168–172 which ALLOWs every request. The advertised "CNNFOLE-powered AI intrusion detection" is entirely dead code in any containerized deployment.
+The threat_intelligence_engine.py (/home/daksh/working/hackathon/zt-SDX/CNNFOLE/ai-architecture/threat_intelligence/threat_intelligence_engine.py) is a sophisticated class that:
+- 
+Instantiates MITREMapper, BehavioralBaseline, CampaignCorrelator
+- 
+Runs a 5-stage pipeline: MITRE mapping → behavioral baseline → campaign correlation → threat assessment → recommendation generation
+But ids-service/requirements.txt lists only 5 dependencies (fastapi, uvicorn, pydantic, httpx, numpy). The CNNFOLE pipeline additionally depends on numpy (declared), statistics (stdlib), hashlib (stdlib) — those parts would work if the import path was fixed. But pinecone-client is not listed, so CloudVectorDB will fail silently on import attempt.
+Even if the import succeeded, the following sub-modules have unbounded memory growth with no eviction:
+- 
+MITREMapper.source_tracking: defaultdict(list) — grows per-source-IP forever
+- 
+BehavioralBaseline.ip_baselines/host_baselines/user_baselines: defaultdict(lambda: {...}) — no max-size, no TTL
+- 
+CampaignCorrelator.attack_signatures/time_windows/...: ditto
+- 
+These would cause OOM within hours under real traffic.
+The Actual Detection
+What actually runs in production is 5 regex patterns at main.py:36–46:
+SQL Injection: UNION\s+SELECT|DROP\s+TABLE|INSERT\s+INTO|--|OR\s+1=1|benchmark\(
+XSS: <script|javascript:|onerror=|onload=
+Path Traversal: \.\.\/|\.\.\\|/etc/passwd|/windows/system32
+Command Injection: ;\s*(cat|ls|pwd|whoami|sh|bash|curl|wget|nc|netcat)
+Sensitive Files: \.env|\.git|\.dockerconfigjson|\.aws/credentials
+This inspection operates only on {method} {path} {user_agent} — request bodies are never inspected (InspectRequest has no body field). SQLi/XSS in POST payloads always pass through.
+2. Fail-Open Gateway Middleware (CRITICAL)
+The IDSShieldMiddleware at apps/gateway-api/app/middleware/ids_shield.py (read earlier):
+- 
+Calls IDS service via HTTP POST with 500ms timeout
+- 
+On any exception (timeout, connection refused, HTTP error) → returns next() (allow request)
+- 
+10.0.0.0/8 and 192.168.0.0/16 IPs are skipped entirely — no IDS call is made
+- 
+No circuit breaker, no retry, no degradation mode
+- 
+Combined with the CNNFOLE import failure: every request is ALLOWED — the entire IDS is a no-op
+3. Hardcoded Pinecone API Key (CRITICAL)
+CNNFOLE/ai-architecture/database/db_engine.py:356–359:
+self.api_key = api_key or os.getenv(
+    "PINECONE_API_KEY",
+    "pcsk_Sp3nH_QBPPTmDgnTLwNFuBWF3oZZ2Lg1p4wb2ZnqvG2oCe3df2MBw1kjySKWdnCGmkHg"
+)
+The fallback hardcoded key is present despite a comment calling it a "FIX". This key is embedded in the Docker image layers even if you set PINECONE_API_KEY at runtime.
+4. Auto-Corrector / DB Engine / Event Bus — Orphaned Components
+Three sophisticated subsystems in CNNFOLE/ai-architecture/ are never instantiated:
+- 
+database/db_engine.py: Full partitioned vector store (ip/user/host/session/global scopes), recency-weighted cosine search, k-NN graph edges, TTL sweep, cloud sync to Pinecone, async write flush loop
+- 
+event_bus.py: Threaded pub/sub event bus with emit/on/off
+- 
+validation/auto_corrector.py: FP/FN correction pipeline that writes corrected records back to the DB engine
+None of these are referenced from main.py. The ThreatIntelligenceEngine itself also doesn't use the DB engine — it only has in-memory dicts with no persistence. If the process restarts, all learned baselines, campaigns, and threat actor profiles are lost.
+5. Service Coordination & Security
+Issue	File	Severity
+No auth on IDS endpoints	ids-service/main.py:252–273	HIGH — /ids/threats and /ids/stats expose internal IOCs and metrics
+Trusted network bypass	main.py:49–50	HIGH — any container on 10.0.0.0/8 or 192.168.0.0/16 is invisible to IDS
+Gateway bypasses trust check	ids_shield.py	HIGH — Docker subnet internally bypasses; any compromised internal container = full bypass
+No rate-limit sharing	gateway middleware dir	MED — rate limiter middleware doesn't exist; no coordinated flooding detection
+No circuit breakers	gateway	MED — no retry budget, no fallback, no degradation modes
+6. Trust Architecture Gaps
+Cross-service trust was analyzed previously (auth-service JWT, policy-service RBAC, file-service per-request re-encryption). To summarize:
+Service	Authentication	Authorization	Risk
+gateway-api	JWT middleware	RBAC middleware (delegates to policy-service)	MODERATE — relies on external service
+auth-service	Internal (any service can call)	None	MODERATE — internal network trust
+policy-service	None	None	HIGH — anyone with network access can evaluate any policy
+file-service	JWT (via gateway)	Gateway-enforced	LOW — but per-request re-encryption is expensive
+audit-service	None	None	HIGH — anyone can write audit entries
+ids-service	None	None	CRITICAL — no auth, can be flooded or poisoned
+7. Systemic Risks Summary
+1. 
+Zero effective intrusion detection in production — CNNFOLE import path is wrong for Docker; all traffic is ALLOWED
+2. 
+Fail-open gateway — IDS service failure = no protection, not degraded protection
+3. 
+Hardcoded cloud API key — leaked in Docker image layers
+4. 
+Unbounded memory in CNNFOLE modules — would OOM if import ever worked
+5. 
+No request body inspection — SQLi/XSS in POST payloads are invisible
+6. 
+Orphaned AI architecture — DatabaseEngine, AutoCorrector, EventBus are never wired
+7. 
+No auth on internal services — policy, audit, IDS services have zero authentication
+8. 
+Trusted subnet bypass — Docker subnet is entirely excluded from inspection
+8. Most Dangerous Risk
+The entire ZT-SDX "intrusion detection" capability is non-functional in any containerized deployment, and there is no instrumentation or alerting to detect this. The service reports engine: "passthrough" on its health endpoint but the gateway's IDSShieldMiddleware has no mechanism to verify that the IDS service is actually performing analysis — it treats a 200 response from /ids/inspect as success regardless of the decision. In practice, 100% of attacks receive ALLOW evaluations.

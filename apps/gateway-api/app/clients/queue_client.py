@@ -1,5 +1,3 @@
-import json
-
 import redis
 
 from app.core.config import settings
@@ -11,8 +9,9 @@ client = redis.Redis(
     decode_responses=True,
 )
 
-QUEUE_NAME = "file_jobs"
+STREAM = "file_jobs_stream"
+MAXLEN = 10000
 
 
 def enqueue(job: dict):
-    client.rpush(QUEUE_NAME, json.dumps(job))
+    client.xadd(STREAM, job, maxlen=MAXLEN)

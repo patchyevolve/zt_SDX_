@@ -1,65 +1,88 @@
-# IDS Service: CNNFOLE AI Intrusion Detection Report
+# IDS Service: CNNFOLE Intrusion Detection
 
 ## 1. Overview
-The **IDS Service** provides high-speed, real-time network threat detection using the **CNNFOLE** (Convolutional Neural Network for Online Log Evaluation) architecture. Unlike traditional signature-based IDS (e.g., Snort, Suricata), CNNFOLE uses a deep learning pipeline to identify malicious intent through structural and behavioral analysis of network traffic.
+The **IDS Service** provides real-time request inspection using the **CNNFOLE** (Convolutional Neural Network for Online Log Evaluation) engine. Every HTTP request routed through the Gateway is inspected for malicious content before reaching the target service.
 
-## 2. The CNNFOLE AI Pipeline
-CNNFOLE is a multi-stage, hierarchical neural network designed for low-latency inference on high-throughput network streams.
+## 2. Detection Pipeline
 
-### 2.1 Layer 0: Spatial Analysis (CNN Engine)
-The CNN engine processes individual packets and rolling windows of traffic to identify structural anomalies.
-- **Input**: A rolling window of 64 packets per source IP.
-- **Processing**: Extracts features using **Welford Online Statistics** to track mean and variance without storing all raw data.
-- **Classification**:
-    - **Gate CNN**: A high-speed binary classifier that determines if the window is `NORMAL` or `SUSPICIOUS`.
-    - **Attack CNN**: A multi-class classifier that identifies the specific attack type (e.g., DoS, Brute Force, Lateral Movement).
-    - **Autoencoder**: Calculates the "reconstruction error". A high error indicates traffic that deviates significantly from the trained "normal" baseline (Zero-Day detection).
+### 2.1 Deterministic Signatures
+The first pass checks request metadata (method, path, headers, payload size) against five regex-based signatures:
 
-### 2.2 Layer 1: Temporal Modeling (RNN/SSM Engine)
-Network attacks are rarely single events; they are sequences. Layer 1 uses **Selective State Space Models (SSM)**, inspired by the **Mamba** architecture, to model long-range dependencies.
-- **Mechanism**: Compresses the CNN's spatial embeddings into a 32-dimensional "State Vector".
-- **Temporal Insight**: Detects "Slow-and-Low" attacks, such as distributed port scanning or subtle data exfiltration, by tracking state transitions over minutes or hours.
+- **SQL injection**: Pattern matching on query parameters and request body
+- **Cross-site scripting**: Script tag and event handler detection
+- **Path traversal**: `../` and encoded variants in URL paths
+- **Command injection**: Shell metacharacters and system command patterns
+- **Sensitive file access**: Attempts to read `/etc/passwd`, `.env`, configuration files, etc.
 
-### 2.3 Layer 2: Hierarchical Correlation
-Layer 2 monitors the entire network's health across four distinct timescales:
-- **Fast (1s)**: Detects sudden bursts (DoS/DDoS).
-- **Medium (10s)**: Detects scanning and brute force.
-- **Short-Global (60s)**: Detects coordinated multi-IP campaigns.
-- **Long-Global (10min)**: Detects concept drift and persistent threats.
+Any signature match produces an immediate BLOCK decision.
 
-## 3. Decision & Reasoning (Hybrid Decoder)
-The final stage is an **Attention-Based Decoder** that fuses insights from all three layers:
-- **Attention Weights**: The decoder dynamically weighs local packet data (spatial) against historical trends (temporal) and global network state.
-- **Explainability**: The decoder provides a "reasoning" string, identifying which layer triggered the detection (e.g., "High reconstruction error in Layer 0 + Temporal trend in Layer 1").
+### 2.2 CNNFOLE Traffic Analysis
+If no deterministic signature matches, the request is passed to the CNNFOLE engine for behavioral analysis.
 
-## 4. Operational Integration: The Gateway Shield
-The IDS is integrated into the ZT-SDX request pipeline via the **IDS Shield Middleware**:
-1. **Metadata Extraction**: Before reaching any route, the Gateway sends request metadata (IP, path, payload size, method) to the IDS.
-2. **Inference**: The IDS performs inference in <500ms.
-3. **Response Mapping**:
-    - `CRITICAL` -> `BLOCK`: Gateway returns a 403 Forbidden.
-    - `HIGH` -> `ALERT`: Gateway allows the request but fires a high-priority alert.
-    - `MEDIUM/LOW` -> `LOG`: Gateway allows the request and logs the event for later review.
+#### Layer 0 — Spatial Feature Extraction (CNN)
+Convolutional layers process request features extracted from each request (source IP, method, path, user agent, payload size, timing). Key components:
 
-## 5. Performance & Reliability
-### 5.1 Fail-Open Design
-To ensure business continuity, the IDS Shield is designed to **Fail-Open**. If the IDS service is unreachable or the inference exceeds the 500ms timeout, the Gateway permits the traffic but logs the failure.
+- **Feature projection**: Raw request metadata mapped to a 64-dimensional embedding via three convolutional layers with batch normalization
+- **Gate classifier**: Binary scoring layer that estimates the probability of malicious intent based on feature entropy and request rate
+- **Attack classifier**: 6-class classifier trained to identify specific attack types (DoS, brute force, port scan, web attack, lateral movement, C2)
+- **Reconstruction check**: Autoencoder computes reconstruction error; high error indicates traffic deviating from observed baselines
 
-### 5.2 Performance Metrics
-- **Throughput**: Capable of analyzing 1,000+ requests per second per node.
-- **Latency**: Average inference time of 15ms.
-- **Accuracy**: 94%+ on known attack classes; 87%+ on synthetic zero-day anomalies.
+#### Layer 1 — Temporal Sequence Analysis (RNN/SSM)
+Recurrent and state-space layers track request sequences per source IP over time. The engine maintains a 32-dimensional state vector per IP, updated with each request. This enables detection of:
 
-## 6. Threat Classification Matrix
-| Attack Class | Layer Trigger | Action | Description |
-|--------------|---------------|--------|-------------|
-| **DoS/DDoS** | Layer 0/2 | `BLOCK` | High-frequency packet bursts or malformed payloads. |
-| **Brute Force**| Layer 1 | `BLOCK` | Repeated failed authentication attempts over time. |
-| **Lateral Mov**| Layer 1/2 | `ALERT` | Unusual movement between internal resources. |
-| **Exfiltration**| Layer 2 | `ALERT` | High-volume data transfers to unrecognized destinations. |
-| **C2 Heartbeat**| Layer 1 | `BLOCK` | Low-frequency, periodic "beaconing" signals. |
+- Slow brute force attempts spread across minutes
+- Distributed scanning from multiple endpoints
+- Periodic C2 beaconing at regular intervals
+- Gradual data exfiltration below per-request thresholds
 
-## 7. Future Roadmap
-- **eBPF Integration**: Moving the IDS check from the application layer (FastAPI) to the kernel layer (eBPF) for near-line-speed performance.
-- **Graph Neural Networks (GNN)**: Implementing GNNs to model the entire network as a graph, detecting attacks based on changes in connection topology.
-- **Federated Learning**: Allowing decentralized agents to share threat models without sharing raw data, enhancing privacy in multi-org deployments.
+#### Layer 2 — Hierarchical Correlation
+A two-level hierarchy correlates events across four timescales (1s, 10s, 60s, 600s):
+
+- **Per-IP tracking**: Fast timescales detect burst attacks (DoS, rapid scanning)
+- **Global state**: Slow timescales detect coordinated multi-host campaigns
+- **Promotion logic**: Sustained anomalous activity at lower tiers is promoted to higher tiers for cross-entity correlation
+
+### 2.3 Decision Fusion
+Outputs from all three layers are fused through an attention-weighted decoder that produces:
+
+- **Threat level**: CRITICAL, HIGH, MEDIUM, LOW, or INFO
+- **Confidence score**: 0.0–1.0
+- **Prediction**: Specific attack type or anomaly description
+
+### 2.4 Decision Mapping
+
+| Engine Output | Gateway Action |
+|---------------|----------------|
+| CRITICAL | BLOCK — 403 Forbidden, alert created |
+| HIGH | ALERT — request allowed, high-priority alert fired |
+| MEDIUM | LOG — request allowed, event logged |
+| LOW | LOG — request allowed, event logged |
+| INFO | ALLOW — pass through |
+
+## 3. Performance
+
+- **Inference timeout**: 500ms per request; the engine returns ALLOW with a logged warning if exceeded
+- **Fail-open**: If the IDS service is unreachable, traffic passes through with a logged warning
+- **Trusted IP bypass**: Internal networks and configured trusted IPs skip certain checks
+- **Per-IP rate tracking**: 60-second sliding window tracks request frequency per source IP
+
+## 4. Integration
+
+The IDS service is called by the Gateway's IDS Shield middleware on every request. The middleware:
+
+1. Extracts request metadata (method, path, query params, headers, payload size, source IP)
+2. Sends metadata to the IDS service via `POST /ids/inspect`
+3. Maps the returned threat level to a Gateway decision
+4. Logs the inspection result to the audit service
+5. Returns 403 if BLOCK, otherwise passes the request to the next middleware
+
+## 5. Threat Intelligence Endpoints
+
+| Endpoint | Purpose |
+|----------|---------|
+| `GET /ids/threats` | Current active threats and indicators from the engine |
+| `GET /ids/stats` | Detection statistics: block/alert/allow counts per threat level |
+
+## 6. Architecture
+
+The IDS service is a single FastAPI application (`main.py`) with no internal subpackage structure. The CNNFOLE engine codebase lives at `/CNNFOLE/ai-architecture/` and is copied into the Docker image at build time. The engine is loaded at startup; if loading fails, the service runs in pass-through mode with deterministic signatures only.
