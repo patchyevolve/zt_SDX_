@@ -172,9 +172,10 @@ def inspect(req: InspectRequest):
     rate_hz = _get_request_rate(req.source_ip)
     
     if _engine is None:
-        _stats["allowed"] += 1
+        _stats["logged"] += 1
         return InspectResponse(
-            decision="ALLOW", threat_level="INFO", risk_score=0.0, fired_rules=[], recommendations=[]
+            decision="LOG", threat_level="LOW", risk_score=5.0, fired_rules=["ENGINE_DOWN"],
+            recommendations=["CNNFOLE engine not loaded — running without behavioral analysis"]
         )
 
     try:
@@ -245,13 +246,13 @@ def inspect(req: InspectRequest):
 
     except Exception as e:
         logger.error(f"IDS inspection error for {req.source_ip}: {e}")
-        _stats["allowed"] += 1
+        _stats["logged"] += 1
         return InspectResponse(
-            decision="ALLOW",
-            threat_level="INFO",
-            risk_score=0.0,
-            fired_rules=[],
-            recommendations=[f"IDS error: {str(e)[:100]}"],
+            decision="LOG",
+            threat_level="LOW",
+            risk_score=5.0,
+            fired_rules=["IDS_ERROR"],
+            recommendations=[f"IDS inference error: {str(e)[:200]}"],
         )
 
 @app.get("/ids/threats")

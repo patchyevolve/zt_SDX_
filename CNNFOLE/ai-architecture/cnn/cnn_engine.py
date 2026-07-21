@@ -3,7 +3,10 @@ CNN Engine — L0 LocalAnalyzer (ids_level0.hpp)
 Produces 64-dim embedding + rolling z-score anomaly score,
 burst metric, and entropy — matching LocalState exactly.
 """
-import math, random
+import json
+import math
+import os
+import random
 import numpy as np
 from datetime import datetime
 from collections import deque, defaultdict
@@ -39,6 +42,10 @@ class CNNLayer:
         )
 
     def forward(self, x):
+        if not isinstance(x, (list, np.ndarray)):
+            raise TypeError(f"{self.name}: expected list or ndarray, got {type(x).__name__}")
+        if len(x) < self.in_dim:
+            raise ValueError(f"{self.name}: input dim {len(x)} < expected {self.in_dim}")
         xv  = np.asarray(x[:self.in_dim], dtype=np.float32)
         out = self.W @ xv + self.b
         if self.activation_fn == "relu":
@@ -52,45 +59,39 @@ class CNNLayer:
         return out.tolist(), round(activation, 4)
 
 class GateCNN:
-    def __init__(self):
+    def __init__(self, entropy_thresh=0.60, rate_thresh=0.20, payload_thresh=0.40,
+                 combo_entropy=0.30, combo_rate=0.05, asym_thresh=0.30):
+        self.entropy_thresh = entropy_thresh
+        self.rate_thresh = rate_thresh
+        self.payload_thresh = payload_thresh
+        self.combo_entropy = combo_entropy
+        self.combo_rate = combo_rate
+        self.asym_thresh = asym_thresh
         self.layer1 = CNNLayer("gate_fc1", 64, 16, seed=111)
         self.layer2 = CNNLayer("gate_fc2", 16, 1, seed=222, activation="sigmoid")
+
     def forward(self, raw_features):
-        # ✓ FIX: Use feature-based heuristic on raw features (8 dims)
-        # raw_features = [bytes_in, bytes_out, port_src, port_dst, protocol, flags, entropy, rate_hz]
-        # All normalized to [0, 1]
         if len(raw_features) < 8:
             return 0.0
-        
-        bytes_in = raw_features[0]   # Normalized bytes_in
-        bytes_out = raw_features[1]  # Normalized bytes_out
-        entropy = raw_features[6]    # Normalized entropy
-        rate_hz = raw_features[7]    # Normalized rate_hz
-        
-        # Attack heuristic: multiple signals indicate attack
-        # ✓ TRAINING PHASE: More aggressive detection to catch all attack types
+
+        bytes_in = raw_features[0]
+        bytes_out = raw_features[1]
+        entropy = raw_features[6]
+        rate_hz = raw_features[7]
+
         prob = 0.0
-        
-        # Signal 1: High entropy (encrypted/obfuscated traffic like C2, Exfiltration, DNS Tunnel)
-        if entropy > 0.60:  # Lowered from 0.70
+
+        if entropy > self.entropy_thresh:
             prob += 0.35
-        
-        # Signal 2: High rate (DoS/scanning/brute force)
-        if rate_hz > 0.20:  # Lowered from 0.30 to catch more attacks
+        if rate_hz > self.rate_thresh:
             prob += 0.35
-        
-        # Signal 3: Large payload (exfiltration/C2)
-        if bytes_in > 0.40 or bytes_out > 0.40:  # Lowered from 0.50
+        if bytes_in > self.payload_thresh or bytes_out > self.payload_thresh:
             prob += 0.25
-        
-        # Signal 4: Combination of moderate entropy + rate (catches low-rate C2)
-        if entropy > 0.30 and rate_hz > 0.05:  # Lowered thresholds
+        if entropy > self.combo_entropy and rate_hz > self.combo_rate:
             prob += 0.15
-        
-        # Signal 5: Asymmetric traffic (exfiltration has high bytes_out)
-        if bytes_out > 0.30 and bytes_in < 0.20:
+        if bytes_out > self.asym_thresh and bytes_in < 0.20:
             prob += 0.20
-        
+
         return min(prob, 1.0)
 
 class AttackCNN:
@@ -184,7 +185,7 @@ class CNNEngine:
     L0 stage: per-source LocalAnalyzer + 3-layer CNN projection.
     Emits LocalState-equivalent: embedding(64), anomaly_score, entropy, burst_metric.
     """
-    def __init__(self, event_bus):
+    def __init__(self, event_bus, weights_dir: str = None):
         self.event_bus = event_bus
         self.layers = [
             CNNLayer("conv1",  8, 32, seed=42),
@@ -195,6 +196,39 @@ class CNNEngine:
         self.gate_cnn = GateCNN()
         self.attack_cnn = AttackCNN()
         self.autoencoder = Autoencoder()
+        self._trained = False
+        if weights_dir:
+            self.load_weights(weights_dir)
+
+    def load_weights(self, weights_dir: str):
+        """Load trained weights from train_weights.py output directory."""
+        manifest_path = os.path.join(weights_dir, "manifest.json")
+        if not os.path.isfile(manifest_path):
+            return
+        with open(manifest_path) as f:
+            manifest = json.load(f)
+        for entry in manifest.get("layers", []):
+            path = os.path.join(weights_dir, f"{entry['name']}.npz")
+            alt = os.path.join(weights_dir, f"layer_{entry['name']}.npz")
+            indexed = os.path.join(weights_dir, f"layer_0_{entry['name']}.npz")
+            npz_path = path if os.path.isfile(path) else (alt if os.path.isfile(alt) else indexed)
+            if os.path.isfile(npz_path):
+                data = np.load(npz_path)
+                for layer in self.layers:
+                    if layer.name == entry["name"]:
+                        layer.W = data["W"]
+                        layer.b = data["b"]
+        for entry in manifest.get("autoencoder", []):
+            path = os.path.join(weights_dir, f"{entry['name']}.npz")
+            if os.path.isfile(path):
+                data = np.load(path)
+                if entry["name"] == "ae_enc":
+                    self.autoencoder.enc1.W = data["W"]
+                    self.autoencoder.enc1.b = data["b"]
+                elif entry["name"] == "ae_dec":
+                    self.autoencoder.dec1.W = data["W"]
+                    self.autoencoder.dec1.b = data["b"]
+        self._trained = True
 
     def _raw_features(self, payload: dict) -> list:
         return [

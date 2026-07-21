@@ -328,51 +328,22 @@ class DecisionEngine:
 
 class MetaLearningCoordinator:
     """
-    Coordinates ThresholdLearner, FusionController, AdaptiveCollaborator
-    and performs CNN + AE fusion adaptive BATCH UPDATE.
+    CNN + AE fusion with fixed weights.
+    Adaptive BATCH UPDATE removed — it had no ground truth signal and caused
+    random drift in fusion weights based on variance alone.
     """
     def __init__(self):
-        self.performance_feedback = []
-        self.batch_size = 10
         self.fusion_weights = {"cnn": 0.6, "ae": 0.4}
-        self.adaptive_threshold = 0.5
-        
-    def threshold_learner(self, anomaly_scores):
-        if anomaly_scores:
-            self.adaptive_threshold = np.mean(anomaly_scores) + 0.1 * np.std(anomaly_scores)
-            
+
     def fusion_controller(self, cnn_prob, recon_error):
-        # Normalize recon error roughly
         norm_recon = min(recon_error / 100.0, 1.0)
         fused_score = self.fusion_weights["cnn"] * cnn_prob + self.fusion_weights["ae"] * norm_recon
         return fused_score
-        
-    def adaptive_collaborator(self, fused_score, true_label=None):
-        self.performance_feedback.append(fused_score)
-        if len(self.performance_feedback) >= self.batch_size:
-            # Adaptive BATCH UPDATE
-            self.threshold_learner(self.performance_feedback)
-            # Adjust fusion weights based on variance (simple heuristic)
-            var = np.var(self.performance_feedback)
-            old_weights = dict(self.fusion_weights)
-            if var > 0.1:
-                self.fusion_weights["cnn"] = min(0.9, self.fusion_weights["cnn"] + 0.05)
-                self.fusion_weights["ae"]  = max(0.1, self.fusion_weights["ae"] - 0.05)
-            else:
-                self.fusion_weights["cnn"] = max(0.1, self.fusion_weights["cnn"] - 0.05)
-                self.fusion_weights["ae"]  = min(0.9, self.fusion_weights["ae"] + 0.05)
-            
-            print(f"\n[Meta-Learning] BATCH UPDATE! | Var: {var:.3f} | Threshold: {self.adaptive_threshold:.3f}")
-            print(f"[Meta-Learning] Fusion Weights: {old_weights} -> {self.fusion_weights}")
-            
-            self.performance_feedback.clear()
-            
+
     def process(self, cnn_event):
         cnn_prob = cnn_event.get("is_attack_prob", 0.0)
         recon_error = cnn_event.get("recon_error", 0.0)
-        fused_score = self.fusion_controller(cnn_prob, recon_error)
-        self.adaptive_collaborator(fused_score)
-        return fused_score
+        return self.fusion_controller(cnn_prob, recon_error)
 
 # Main HybridDecoder
 class HybridDecoder:

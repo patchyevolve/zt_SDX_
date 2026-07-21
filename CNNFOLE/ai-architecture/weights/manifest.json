@@ -1,0 +1,31 @@
+{
+  "layers": [
+    {
+      "name": "conv1",
+      "in_dim": 8,
+      "out_dim": 32
+    },
+    {
+      "name": "conv2",
+      "in_dim": 32,
+      "out_dim": 64
+    },
+    {
+      "name": "conv3",
+      "in_dim": 64,
+      "out_dim": 64
+    }
+  ],
+  "autoencoder": [
+    {
+      "name": "ae_enc",
+      "in_dim": 64,
+      "out_dim": 16
+    },
+    {
+      "name": "ae_dec",
+      "in_dim": 16,
+      "out_dim": 64
+    }
+  ]
+}

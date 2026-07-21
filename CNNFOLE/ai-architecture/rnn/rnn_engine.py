@@ -185,15 +185,14 @@ class HierarchicalSSM:
         self.drift_score     = 0.0
         self._tick           = 0
 
-    def update(self, seg: dict, seg_count: int = 0, force_all: bool = False) -> dict:
+    def update(self, seg: dict, seg_count: int = 0) -> dict:
         self._tick += 1
         anomaly_trend = seg.get("anomaly_trend", 0.0)
         state_vec     = seg.get("state_vector", [0.0] * SSM_STATE_DIM)
 
-        # L2s (layer 0) — §1.5 L1→L2s
-        promote_l2s = force_all or anomaly_trend > PROMOTE_THRESH
-        skip_l2s    = (not force_all and
-                       anomaly_trend < SKIP_THRESH and
+        # L2s (layer 0) — promote if anomaly trend exceeds threshold
+        promote_l2s = anomaly_trend > PROMOTE_THRESH
+        skip_l2s    = (anomaly_trend < SKIP_THRESH and
                        seg_count < MIN_SEGMENTS)
         if promote_l2s and not skip_l2s:
             try:
@@ -202,13 +201,11 @@ class HierarchicalSSM:
             except Exception:
                 self.layers[0].reset()
 
-        # L2m (layer 1) — §1.6 L2s→L2m
-        promote_l2m = (force_all or
-                       self._tick % TICK_RATES[1] == 0 or
+        # L2m (layer 1) — periodic promotion based on tick rate
+        promote_l2m = (self._tick % TICK_RATES[1] == 0 or
                        self.anomaly_history > 0.55 or
                        self.drift_score > 3.0)
-        skip_l2m    = (not force_all and
-                       self.anomaly_history < SKIP_THRESH and
+        skip_l2m    = (self.anomaly_history < SKIP_THRESH and
                        self.drift_score < 1.0)
         if promote_l2m and not skip_l2m:
             try:
@@ -217,13 +214,11 @@ class HierarchicalSSM:
             except Exception:
                 self.layers[1].reset()
 
-        # L2l-short (layer 2) — §1.7 L2m→L2l
-        promote_l2l = (force_all or
-                       self._tick % TICK_RATES[2] == 0 or
+        # L2l-short (layer 2)
+        promote_l2l = (self._tick % TICK_RATES[2] == 0 or
                        self.drift_score > 8.0 or
                        self.anomaly_history > 0.70)
-        skip_l2l    = (not force_all and
-                       self.anomaly_history < 0.70 and
+        skip_l2l    = (self.anomaly_history < 0.70 and
                        self.drift_score < 8.0)
         if promote_l2l and not skip_l2l:
             try:
@@ -233,8 +228,7 @@ class HierarchicalSSM:
                 self.layers[2].reset()
 
         # L2l-global (layer 3) — slowest
-        promote_global = (force_all or
-                          self._tick % TICK_RATES[3] == 0 or
+        promote_global = (self._tick % TICK_RATES[3] == 0 or
                           self.drift_score > 12.0)
         if promote_global:
             try:
@@ -370,37 +364,14 @@ class RNNEngine:
             }
             self.event_bus.emit("rnn_context", context_event)
 
-        seg_state = self._last_seg[source]
-        gs_state  = self._last_global[source]
-
-        # Build return dict (used by decoder — always returned, not just on flush)
-        h = l1.ssm.h
-        forget_approx = round(sum(abs(v) for v in h[:16]) / (16 + 1e-9), 4)
-        input_approx  = round(sum(abs(v) for v in h[16:]) / (16 + 1e-9), 4)
-        output_approx = round(l1.ssm.energy() / (SSM_STATE_DIM + 1e-9), 4)
-
+        if seg is not None:
+            return context_event
         return {
-            "type":            "rnn_context",
-            "frame_id":        frame_id,
-            "source":          source,
-            "sequence_length": self._event_count[source],
-            "context_vector":  seg_state["state_vector"],
-            "anomaly_trend":   seg_state["anomaly_trend"],
-            "rate_mean":       seg_state["rate_mean"],
-            "error_freq":      seg_state["error_freq"],
-            "dominant_type":   seg_state["dominant_type"],
-            "segment_count":   seg_state["segment_count"],
-            "global_state":    gs_state,
-            "anomaly_history": gs_state["anomaly_history"],
-            "drift_score":     gs_state["drift_score"],
-            "layer_energies":  l2.layer_energies(),
-            "gate_stats": {
-                "forget": forget_approx,
-                "input":  input_approx,
-                "output": output_approx,
-            },
-            "cell_energy": round(l1.ssm.energy(), 4),
-            "timestamp":   datetime.now().isoformat(),
+            "type":       "rnn_context",
+            "frame_id":   frame_id,
+            "source":     source,
+            "flushed":    False,
+            "timestamp":  datetime.now().isoformat(),
         }
 
     def active_sources(self) -> list:
