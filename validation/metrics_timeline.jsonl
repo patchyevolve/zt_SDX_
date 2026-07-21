@@ -1,0 +1,11 @@
+{"timestamp": "2024-04-20T12:00:00", "is_attack": true, "decision": "Block", "attack_class": "DoS/DDoS", "correct": true}
+{"timestamp": "2024-04-20T12:00:01", "is_attack": false, "decision": "Block", "attack_class": "unknown", "correct": false}
+{"timestamp": "2024-04-20T12:00:02", "is_attack": true, "decision": "Ignore", "attack_class": "PortScan", "correct": false}
+{"timestamp": "2024-04-20T12:00:00", "is_attack": true, "decision": "Block", "attack_class": "DoS/DDoS", "correct": true}
+{"timestamp": "2024-04-20T12:00:01", "is_attack": false, "decision": "Ignore", "attack_class": "unknown", "correct": true}
+{"timestamp": "2024-04-20T12:00:02", "is_attack": false, "decision": "Block", "attack_class": "unknown", "correct": false}
+{"timestamp": "2024-04-20T12:00:03", "is_attack": true, "decision": "Ignore", "attack_class": "PortScan", "correct": false}
+{"timestamp": "2024-04-20T12:00:04", "is_attack": true, "decision": "Block", "attack_class": "BruteForce/CredentialStuffing", "correct": true}
+{"timestamp": "2024-04-20T12:00:00", "is_attack": true, "decision": "Block", "attack_class": "DoS/DDoS", "correct": true}
+{"timestamp": "2024-04-20T12:00:01", "is_attack": false, "decision": "Ignore", "attack_class": "unknown", "correct": true}
+{"timestamp": "2024-04-20T12:00:02", "is_attack": true, "decision": "Block", "attack_class": "DoS/DDoS", "correct": true}

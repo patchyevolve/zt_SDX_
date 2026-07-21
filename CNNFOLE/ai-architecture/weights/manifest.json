@@ -16,6 +16,9 @@
       "out_dim": 64
     }
   ],
+  "classifier": {
+    "n_classes": 5
+  },
   "autoencoder": [
     {
       "name": "ae_enc",

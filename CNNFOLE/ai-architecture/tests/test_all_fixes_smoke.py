@@ -69,9 +69,13 @@ def train_minimal():
         epochs = 3
         lr = 0.001
         samples = 20000
+        wd = 1e-4
+        noise = 0.02
 
     train(layers, ae_enc, ae_dec, csvs[:3], Args())
-    out_dir = save_weights(layers, [ae_enc, ae_dec])
+    clf_W = np.random.randn(64, 5).astype(np.float32) * 0.01
+    clf_b = np.zeros(5, dtype=np.float32)
+    out_dir = save_weights(layers, clf_W, clf_b, [ae_enc, ae_dec])
     return out_dir
 
 
