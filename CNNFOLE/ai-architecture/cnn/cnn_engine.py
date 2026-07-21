@@ -10,6 +10,7 @@ import random
 import numpy as np
 from datetime import datetime
 from collections import deque, defaultdict
+from typing import Optional
 
 EMBEDDING_DIM = 64   # kEmbeddingDim
 LOCAL_WINDOW  = 64   # kLocalWindow
@@ -180,12 +181,43 @@ class LocalAnalyzer:
         self._M2   = [0.0, 0.0]
 
 
+class TemporalPredictor:
+    """
+    2-layer MLP: 64 → 32 (ReLU) → 64.
+    Predicts next embedding from current embedding.
+    Prediction error = ||predicted - actual||^2 = anomaly signal.
+    """
+    def __init__(self, seed: int = 777):
+        rng = random.Random(seed)
+        self.W1 = np.array(
+            [[rng.gauss(0, 0.1) for _ in range(64)] for _ in range(32)],
+            dtype=np.float32,
+        )
+        self.b1 = np.zeros(32, dtype=np.float32)
+        self.W2 = np.array(
+            [[rng.gauss(0, 0.1) for _ in range(32)] for _ in range(64)],
+            dtype=np.float32,
+        )
+        self.b2 = np.zeros(64, dtype=np.float32)
+
+    def forward(self, emb: np.ndarray) -> np.ndarray:
+        h = np.maximum(0, emb @ self.W1.T + self.b1)
+        pred = h @ self.W2.T + self.b2
+        return pred
+
+    def pred_error(self, emb_t: np.ndarray, emb_t1: np.ndarray) -> float:
+        pred = self.forward(emb_t)
+        err = float(np.mean((pred - emb_t1) ** 2))
+        return err
+
+
 class CNNEngine:
     """
     L0 stage: per-source LocalAnalyzer + 3-layer CNN projection.
     Emits LocalState-equivalent: embedding(64), anomaly_score, entropy, burst_metric.
     """
-    def __init__(self, event_bus, weights_dir: str = None):
+    def __init__(self, event_bus, weights_dir: str = None,
+                 adapt_lr: float = 1e-4, adapt_threshold: float = 0.3):
         self.event_bus = event_bus
         self.layers = [
             CNNLayer("conv1",  8, 32, seed=42),
@@ -196,7 +228,12 @@ class CNNEngine:
         self.gate_cnn = GateCNN()
         self.attack_cnn = AttackCNN()
         self.autoencoder = Autoencoder()
+        self.temporal_predictor = TemporalPredictor()
+        self._emb_history: dict = defaultdict(lambda: deque(maxlen=16))
         self._trained = False
+        self._adapt_lr = adapt_lr
+        self._adapt_threshold = adapt_threshold
+        self._adapt_count = 0
         if weights_dir:
             self.load_weights(weights_dir)
 
@@ -228,6 +265,13 @@ class CNNEngine:
                 elif entry["name"] == "ae_dec":
                     self.autoencoder.dec1.W = data["W"]
                     self.autoencoder.dec1.b = data["b"]
+        pred_path = os.path.join(weights_dir, "predictor.npz")
+        if os.path.isfile(pred_path):
+            data = np.load(pred_path)
+            self.temporal_predictor.W1 = data["W1"]
+            self.temporal_predictor.b1 = data["b1"]
+            self.temporal_predictor.W2 = data["W2"]
+            self.temporal_predictor.b2 = data["b2"]
         self._trained = True
 
     def _raw_features(self, payload: dict) -> list:
@@ -263,12 +307,22 @@ class CNNEngine:
         atk_class, atk_probs = "none", [0.0]*6
         recon_error = 0.0
         
+        # Temporal prediction error
+        history = self._emb_history[source]
+        pred_error = 0.0
+        if len(history) >= 1:
+            prev_emb = np.array(history[-1], dtype=np.float32)
+            pred_error = self.temporal_predictor.pred_error(prev_emb, np.array(x, dtype=np.float32))
+        history.append(x)
+
         if is_attack_prob > 0.5:
             atk_class, atk_probs = self.attack_cnn.forward(x)
             print(f"[CNN Engine] Gate=Attack ({is_attack_prob:.2f}) -> AttackCNN: {atk_class}")
         else:
             recon_error = self.autoencoder.forward(x)
-            print(f"[CNN Engine] Gate=Normal ({is_attack_prob:.2f}) -> Autoencoder err: {recon_error:.4f}")
+            print(f"[CNN Engine] Gate=Normal ({is_attack_prob:.2f}) -> AE err={recon_error:.4f} pred_err={pred_error:.4f}")
+
+        anomaly_combined = min(1.0, 0.5 * local["anomaly_score"] + 0.3 * recon_error + 0.2 * pred_error)
 
         feature_event = {
             "type":           "cnn_features",
@@ -276,11 +330,12 @@ class CNNEngine:
             "source":         source,
             "event_type":     event_type,
             "feature_vector": [round(v, 6) for v in x],   # 64-dim embedding
-            # New outputs
             "is_attack_prob": float(is_attack_prob),
             "atk_class":      atk_class,
             "atk_probs":      atk_probs,
             "recon_error":    recon_error,
+            "pred_error":     round(pred_error, 6),
+            "anomaly_combined": round(anomaly_combined, 4),
             # LocalState fields
             "anomaly_score":  local["anomaly_score"],
             "entropy":        local["entropy"],
@@ -294,8 +349,40 @@ class CNNEngine:
             "activation":     last_activation,
             "timestamp":      datetime.now().isoformat(),
         }
+
+        # Online adaptation: slow SGD on low-anomaly frames
+        if anomaly_combined < self._adapt_threshold and recon_error > 0:
+            self._adapt(x, recon_error)
+
         self.event_bus.emit("cnn_features", feature_event)
         return feature_event
+
+    def _adapt(self, embedding: list, recon_error: float):
+        """One step of online SGD on autoencoder for benign frames."""
+        lr = self._adapt_lr
+        x = np.array(embedding, dtype=np.float32)
+        # Forward through autoencoder
+        enc = self.autoencoder.enc1.W @ x + self.autoencoder.enc1.b
+        enc = np.maximum(0, enc)
+        dec = self.autoencoder.dec1.W @ enc + self.autoencoder.dec1.b
+        err = dec - x
+        # Backward
+        d_dec = 2 * err
+        d_W_dec = np.outer(d_dec, enc)
+        d_b_dec = d_dec
+        d_enc = self.autoencoder.dec1.W.T @ d_dec
+        d_enc = d_enc * (enc > 0).astype(np.float32)
+        d_W_enc = np.outer(d_enc, x)
+        d_b_enc = d_enc
+        # Update with tiny lr
+        self.autoencoder.dec1.W -= lr * d_W_dec
+        self.autoencoder.dec1.b -= lr * d_b_dec
+        self.autoencoder.enc1.W -= lr * d_W_enc
+        self.autoencoder.enc1.b -= lr * d_b_enc
+        self._adapt_count += 1
+
+    def reset_source(self, source: str):
+        self._emb_history.pop(source, None)
 
     def process_frame(self, frame_id: int) -> dict:
         """Synthetic shim."""

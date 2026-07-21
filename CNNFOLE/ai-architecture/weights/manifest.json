@@ -30,5 +30,6 @@
       "in_dim": 16,
       "out_dim": 64
     }
-  ]
+  ],
+  "predictor": true
 }

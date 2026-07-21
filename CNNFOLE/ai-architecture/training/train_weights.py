@@ -26,7 +26,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from cnn.cnn_engine import CNNLayer
+from cnn.cnn_engine import CNNLayer, TemporalPredictor
 
 
 N_CLASSES = 5
@@ -157,6 +157,43 @@ def evaluate(layers, clf_W, clf_b, X, y):
     probs = exp / exp.sum(axis=1, keepdims=True)
     preds = probs.argmax(axis=1)
     return (preds == y).mean() * 100
+
+
+def train_predictor(predictor, benign_embeddings, lr=0.01, epochs=20):
+    """Train temporal predictor on benign embedding pairs (emb_t → emb_{t+1})."""
+    X = np.array(benign_embeddings, dtype=np.float32)
+    n = X.shape[0]
+    if n < 2:
+        return
+    for epoch in range(epochs):
+        perm = np.random.RandomState(epoch + 2000).permutation(n)
+        X_s = X[perm]
+        loss_sum = 0.0
+        for i in range(0, n - 1, 64):
+            emb_t = X_s[i:i + 64]
+            emb_t1 = X_s[i + 1:i + 65]
+            B = emb_t.shape[0]
+            if B == 0 or emb_t.shape != emb_t1.shape:
+                continue
+            # Forward
+            h = np.maximum(0, emb_t @ predictor.W1.T + predictor.b1)
+            pred = h @ predictor.W2.T + predictor.b2
+            err = pred - emb_t1
+            loss = np.mean(err ** 2)
+            loss_sum += loss.item() * B
+            # Backward
+            d_pred = 2 * err / B
+            d_W2 = d_pred.T @ h
+            d_b2 = d_pred.sum(axis=0)
+            d_h = d_pred @ predictor.W2
+            d_h = d_h * (h > 0).astype(np.float32)
+            d_W1 = d_h.T @ emb_t
+            d_b1 = d_h.sum(axis=0)
+            predictor.W2 -= lr * d_W2
+            predictor.b2 -= lr * d_b2
+            predictor.W1 -= lr * d_W1
+            predictor.b1 -= lr * d_b1
+    return loss_sum / max(n, 1)
 
 
 def train(layers, ae_enc, ae_dec, csv_files, args):
@@ -304,11 +341,21 @@ def train(layers, ae_enc, ae_dec, csv_files, args):
             break
 
     print(f"\nBest validation accuracy: {best_val_acc:.1f}%")
-    save_weights(layers, clf_W, clf_b, [ae_enc, ae_dec])
+
+    # Train temporal predictor on benign embeddings
+    predictor = TemporalPredictor()
+    benign_mask = y_train == 0
+    if benign_mask.any():
+        benign_emb = _project(X_train[benign_mask][:10000], layers)
+        if len(benign_emb) >= 2:
+            ploss = train_predictor(predictor, benign_emb, lr=0.01, epochs=10)
+            print(f"Temporal predictor trained (final loss: {ploss:.6f})")
+
+    save_weights(layers, clf_W, clf_b, [ae_enc, ae_dec], predictor=predictor)
     print("Done.")
 
 
-def save_weights(layers, clf_W, clf_b, autoencoder_layers, output_dir=None):
+def save_weights(layers, clf_W, clf_b, autoencoder_layers, output_dir=None, predictor=None):
     if output_dir is None:
         output_dir = os.path.join(os.path.dirname(__file__), "..", "weights")
     os.makedirs(output_dir, exist_ok=True)
@@ -324,11 +371,19 @@ def save_weights(layers, clf_W, clf_b, autoencoder_layers, output_dir=None):
 
     np.savez_compressed(os.path.join(output_dir, "classifier.npz"), W=clf_W, b=clf_b)
 
+    if predictor is not None:
+        np.savez_compressed(
+            os.path.join(output_dir, "predictor.npz"),
+            W1=predictor.W1, b1=predictor.b1,
+            W2=predictor.W2, b2=predictor.b2,
+        )
+
     manifest = {
         "layers": [{"name": l.name, "in_dim": l.in_dim, "out_dim": l.out_dim} for l in layers],
         "classifier": {"n_classes": N_CLASSES},
         "autoencoder": [{"name": l.name, "in_dim": l.in_dim, "out_dim": l.out_dim}
                         for l in autoencoder_layers],
+        "predictor": True,
     }
     with open(os.path.join(output_dir, "manifest.json"), "w") as f:
         json.dump(manifest, f, indent=2)
