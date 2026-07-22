@@ -26,7 +26,7 @@ EMBEDDING_DIM = 64
 # - Evasion (Escalate + any confidence) → Store immediately (HIGH priority)
 # - Blocked (Block + confidence >= 0.35) → Store normally
 # - Noise (Ignore + confidence < 0.35) → Drop
-MEMORY_WRITE_GATE  = 0.35   # write ip/user/session (blocked records)
+MEMORY_WRITE_GATE  = 0.50   # write ip/user/session (blocked records)
 EVASION_WRITE_GATE = 0.0    # write ALL evasion attempts (even low confidence)
 MEMORY_FORCE_GATE  = 0.65   # also write global (only very high-confidence)
 DRIFT_WRITE_THRESH = 8.0
@@ -112,6 +112,8 @@ class VectorGraphStore:
         else:
             self._emb_matrix = np.array(embs, dtype=np.float32)
             self._norms      = np.sqrt((self._emb_matrix ** 2).sum(axis=1) + 1e-9)
+        # Store which indices have valid embeddings for aligned indexing
+        self._valid_emb_indices = [i for i, r in enumerate(self.records) if r.embedding]
         self._dirty = False
 
     def insert(self, rec: ThreatRecord):
@@ -149,6 +151,12 @@ class VectorGraphStore:
         dots = self._emb_matrix @ q
         sims = dots / (self._norms * q_norm + 1e-9)
 
+        # Build aligned arrays over all records; records without embedding get sim=0
+        n_all = len(self.records)
+        all_sims = np.zeros(n_all, dtype=np.float32)
+        valid_idx = self._valid_emb_indices
+        all_sims[valid_idx] = sims
+
         inserted = np.array([r.inserted_at or now for r in self.records], dtype=np.float64)
         ages     = now - inserted
         valid    = ages <= max_age_s
@@ -156,7 +164,7 @@ class VectorGraphStore:
         recency  = np.exp(-ages / max(RECENCY_TAU, 1.0))
         confs    = np.array([r.confidence or 0.0 for r in self.records], dtype=np.float32)
 
-        scores = (sims * W_SIM + confs * W_ANOMALY + recency * W_TIME + scope_weight)
+        scores = (all_sims * W_SIM + confs * W_ANOMALY + recency * W_TIME + scope_weight)
         scores[~valid] = -1.0
 
         actual_k = min(k, int(valid.sum()))
@@ -169,7 +177,7 @@ class VectorGraphStore:
         expanded_idx = set(top_idx)
         for idx in top_idx:
             for n_idx in self.adjacency_list.get(int(idx), []):
-                if valid[n_idx]:
+                if n_idx < len(valid) and valid[n_idx]:
                     expanded_idx.add(n_idx)
         
         # Re-sort expanded set by score
@@ -177,11 +185,8 @@ class VectorGraphStore:
         expanded_idx.sort(key=lambda i: scores[i], reverse=True)
         final_idx = expanded_idx[:k]
         
-        if len(expanded_idx) > len(top_idx):
-            print(f"[VectorGraph DB] Expanded via graph edges! Neighbors pulled: {len(expanded_idx) - len(top_idx)}")
-
         return [
-            {**self.records[i].to_dict(), "similarity": round(float(sims[i]), 4), 
+            {**self.records[i].to_dict(), "similarity": round(float(all_sims[i]), 4), 
              "graph_degree": len(self.adjacency_list.get(int(i), []))}
             for i in final_idx
         ]
@@ -597,10 +602,6 @@ class DatabaseEngine:
         )
 
         if written:
-            # ✓ FIX 6: Add logging for database writes
-            # REASON: Can't see if records are being written
-            print(f"[db] wrote record: {rec.attack_class} from {rec.source} "
-                  f"(anomaly={anomaly_score:.3f}, confidence={rec.confidence:.3f}, decision={decision})")
             
             self.rolling.append(rec)
             if rec.source:
@@ -617,14 +618,6 @@ class DatabaseEngine:
                         if anomaly_score >= 0.60 and rec.embedding else None)
             with self._write_lock:
                 self._write_queue.append((json.dumps(rec.to_dict()), sig_line))
-        else:
-            # ✓ FIX 6: Log why records are dropped
-            if anomaly_score < MEMORY_WRITE_GATE:
-                print(f"[db] dropped record: anomaly={anomaly_score:.3f} < {MEMORY_WRITE_GATE} gate")
-            elif decision not in ("Block", "Escalate"):
-                print(f"[db] dropped record: decision={decision} (not Block/Escalate)")
-
-
         # Periodic TTL sweep (every 5 min)
         if time.monotonic() - self._last_sweep > 300:
             self.memory.sweep()

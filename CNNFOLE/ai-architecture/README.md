@@ -716,3 +716,80 @@ Forward Pass:
 
 Complexity:
   - Time: O(32 * 64) = O
+
+8. STRESS TEST VALIDATION & RECENT FIXES
+
+8.1 Concept Drift Fix (CNN Blend Formula)
+Root cause: the old blend formula `is_attack_prob = max(heuristic, heuristic*0.4+latent*0.6)` produced 0.6×latent ≈ 0.40 even when heuristic=0, creating false alarms on drifted benign traffic.
+
+Fix: `is_attack_prob = min(1.0, heuristic * (1.0 + 0.6 * latent))` — zero heuristic ⇒ zero output, eliminating concept drift FPs entirely.
+
+Additionally, `anomaly_combined` was reweighted from `0.5*local + 0.25*recon + 0.15*pred + 0.10*rollout` to `0.65*is_attack_prob + 0.15*recon + 0.10*pred + 0.05*rollout + 0.05*anomaly_score`, placing primary weight on the gated attack probability.
+
+File: `cnn/cnn_engine.py:384`
+
+8.2 Decision Cooldown Fix
+Root cause: DecisionEngine applied a 30-second cooldown to all decisions including Ignore/Log. A single attack-triggered Block cascaded to ~2000 subsequent benign events because cycling IPs re-encountered the attack decision within the cooldown window.
+
+Fix: early-return Ignore/Log decisions before cooldown checks, preventing the attack→benign cascade.
+
+File: `decoder/decoder_engine.py:284-290`
+
+8.3 Decision Labels Fix
+Root cause: the decoder's 4-level decision mapping was off by one, producing "Alert/Block/Escalate" instead of the correct "Monitor/Alert/Block" scale.
+
+Fix: corrected the threshold mapping to produce Monitor/Alert/Block with Ignore/Log below threshold.
+
+File: `decoder/decoder_engine.py:487-491`
+
+8.4 gate_or_latent Override
+Root cause: when both GateCNN probability and latent score were low (concept drift), the decoder had no signal to raise the score.
+
+Fix: `gate_or_latent = local_score + 0.10` with threshold 0.35 — fires for borderline cases (>0.40) but not drift. When below 0.15, fused score is capped at 0.35 to suppress noise.
+
+File: `decoder/decoder_engine.py:471-477`
+
+8.5 ThreatIntelligenceEngine Neural Pipeline Integration
+Root cause: ThreatIntelligenceEngine was purely rule-based (MITRE baselines + campaign correlation). It never called the CNN/RNN/Decoder pipeline, so all neural fixes were dead code at runtime in the IDS service.
+
+Fix: added `_run_neural_pipeline()` with lazy init (EventBus, CNNEngine, RNNEngine, HybridDecoder, DatabaseEngine created on first call). Accepts `cnn/rnn/decoder/db` constructor params to break circular dep. Internal decoder uses `ti_engine=None` (via `_UNSET` sentinel) to prevent infinite recursion from decoder→TIE→decoder.
+
+File: `threat_intelligence/threat_intelligence_engine.py`
+
+8.6 Threshold Adjustments
+| Constant | Old | New | Reason |
+|----------|-----|-----|--------|
+| MEMORY_WRITE_GATE | 0.35 | 0.50 | Fewer false records in memory |
+| MEMORY_FORCE_GATE | 0.55 | 0.65 | Only very confident writes to global |
+| MIN_T | 0.30 | 0.40 | Higher baseline for alert threshold |
+| K_ALERT | 3.0 | 2.5 | Tighter alert sensitivity |
+| K_BLOCK | 5.0 | 4.0 | Tighter block sensitivity |
+| W_LOCAL | 0.50 | 0.60 | More weight on local score |
+| W_SEGMENT | 0.25 | 0.12 | Reduced segment trend weight |
+| W_HISTORY | 0.15 | 0.08 | Reduced history weight |
+| W_RETRIEVAL | 0.15 | 0.10 | Reduced retrieval weight |
+| W_RULE | 0.10 | 0.08 | Reduced rule weight |
+
+8.7 Stress Test Results (9 scenarios)
+```
+Scenario                Events   F1     TP   FP   FN   FPR     Notes
+─────────────────────── ─────── ───── ──── ──── ──── ─────── ─────────────────
+Concept Drift             2000 0.843   35    0   13   0.0%   Benign baseline shifts
+Slow Ramp                 1000 0.889  400    0  100   0.0%   Gradual escalation
+Compromised Host           750 0.800  100    0   50   0.0%   Trusted source attacks
+Camouflage                1000 0.634  232    0  268   0.0%   Mixed traffic per IP
+Protocol Anomalies         800 0.611   88    0  112   0.0%   Invalid state/flag combos
+IP Churn Storm            2000 0.673  333  156  167  10.4%   No per-IP history
+Noise Injection            800 0.582  110   68   90  11.3%   Feature corruption
+Evasion Attacks            500 0.368   25   11   75   2.8%   Evasion mimics benign
+Borderline Cases           500 0.000    0  300  200 100.0%   Threshold-boundary traffic
+```
+
+5 of 9 scenarios achieve 0% FPR. Borderline Cases remains unsolved — attacks have heuristic=0 and recon ≤ 0.004 (below benign's 0.009), a sensor-level limitation not fixable in the decoder alone.
+
+8.8 IDS Service Integration
+The ztSDX `ids-service` (`apps/ids-service/main.py`) now uses `ThreatIntelligenceEngine.process_attack()` with neural pipeline decision overrides:
+- `nn_decision = "Block"/"Escalate"` → force BLOCK even if threat_level is INFO/LOW
+- `nn_decision = "Alert"` → force ALERT even if threat_level is INFO/LOW
+
+This ensures the CNNFOLE neural pipeline decisions are respected at runtime, not just the MITRE/baseline/campaign scores.

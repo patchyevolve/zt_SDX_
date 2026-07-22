@@ -197,7 +197,8 @@ def inspect(req: InspectRequest):
         intelligence = _engine.process_attack(event)
         threat_level = intelligence.get("threat_level", "INFO")
         threat_score = float(intelligence.get("threat_score", 0))
-        
+        nn_decision = intelligence.get("decision", "Ignore")
+
         # 3. Decision Guardrail (Validation to prevent False Positives)
         # If AI says BLOCK/ALERT but IP is trusted and rate is low, downgrade to LOG
         if threat_level in ("CRITICAL", "HIGH") and is_trusted(req.source_ip) and rate_hz < 5.0:
@@ -214,6 +215,14 @@ def inspect(req: InspectRequest):
             "INFO":     "ALLOW",
         }
         decision = decision_map.get(threat_level, "ALLOW")
+
+        # Neural pipeline direct decision override (when decoder is confident)
+        if nn_decision in ("Block", "Escalate") and threat_level in ("INFO", "LOW"):
+            decision = "BLOCK"
+            threat_level = "CRITICAL"
+        elif nn_decision == "Alert" and threat_level in ("INFO", "LOW"):
+            decision = "ALERT"
+            threat_level = "HIGH"
 
         # Rules extraction
         mitre = intelligence.get("mitre_mapping", {})

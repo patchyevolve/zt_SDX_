@@ -22,12 +22,12 @@ NUM_HIERARCHY    = 4
 K_TOP_RETRIEVAL  = 8
 
 # ScoreFusionWeights (ids_types.hpp)
-W_LOCAL     = 0.50
-W_SEGMENT   = 0.25
-W_HISTORY   = 0.15
+W_LOCAL     = 0.60
+W_SEGMENT   = 0.12
+W_HISTORY   = 0.08
 W_DRIFT     = 0.10
-W_RETRIEVAL = 0.15
-W_RULE      = 0.10
+W_RETRIEVAL = 0.10
+W_RULE      = 0.08
 
 # Default DecisionThresholds
 T_IGNORE = 0.20
@@ -79,9 +79,9 @@ class AdaptiveThresholds:
     Per-scope EMA baselines → adaptive alert/block thresholds.
     Global baseline (α=0.001), IP baseline (α=0.05).
     """
-    K_ALERT = 3.0
-    K_BLOCK = 5.0
-    MIN_T   = 0.30
+    K_ALERT = 2.5
+    K_BLOCK = 4.0
+    MIN_T   = 0.40
     MAX_T   = 0.90
 
     def __init__(self):
@@ -110,10 +110,13 @@ class AdaptiveThresholds:
     def thresholds(self, source: str = "") -> dict:
         mean = self._ip_mean.get(source, self._global_mean) if source else self._global_mean
         std  = math.sqrt(max(self._ip_var.get(source, self._global_var), 1e-6))
-        alert = max(self.MIN_T, min(self.MAX_T, mean + self.K_ALERT * std))
-        block = max(alert + 0.05, min(0.95, mean + self.K_BLOCK * std))
-        log   = max(0.10, min(alert - 0.05, alert * 0.6))
-        return {"ignore": log * 0.5, "log": log, "alert": alert, "block": block}
+        raw_alert = mean + self.K_ALERT * std
+        raw_block = mean + self.K_BLOCK * std
+        alert = max(self.MIN_T, min(self.MAX_T, raw_alert))
+        block = max(alert + 0.08, min(0.95, raw_block))
+        log   = max(0.28, min(alert - 0.05, alert * 0.55))
+        return {"ignore": max(0.22, log * 0.5), "log": log,
+                "alert": alert, "block": max(0.52, block)}
 
 
 # Correlation engine (ids_correlation.hpp)
@@ -278,6 +281,11 @@ class DecisionEngine:
               thresholds: dict) -> str:
         now = time.time()
 
+        if decision in ("Ignore", "Log"):
+            self._last_decision[source] = decision
+            self._last_time[source]     = now
+            return decision
+
         # Cooldown
         if source in self._last_time:
             age = now - self._last_time[source]
@@ -346,20 +354,24 @@ class MetaLearningCoordinator:
         return self.fusion_controller(cnn_prob, recon_error)
 
 # Main HybridDecoder
+_UNSET = object()
+
 class HybridDecoder:
-    def __init__(self, event_bus):
+    def __init__(self, event_bus, ti_engine=_UNSET):
         self.event_bus   = event_bus
         self.adaptive    = AdaptiveThresholds()
         self.correlation = CorrelationEngine()
         self.decision_eng= DecisionEngine()
         self.meta_coordinator = MetaLearningCoordinator()
-        
-        # Initialize threat intelligence engine
-        try:
-            from threat_intelligence import ThreatIntelligenceEngine
-            self.ti_engine = ThreatIntelligenceEngine()
-        except ImportError:
-            self.ti_engine = None
+
+        if ti_engine is _UNSET:
+            try:
+                from threat_intelligence import ThreatIntelligenceEngine
+                self.ti_engine = ThreatIntelligenceEngine(decoder=self)
+            except ImportError:
+                self.ti_engine = None
+        else:
+            self.ti_engine = ti_engine
 
     def decode(self, cnn_event: dict, rnn_event: dict, db_memory: list = None,
                metadata: dict = None) -> dict:
@@ -421,64 +433,56 @@ class HybridDecoder:
         rule_signal = min(entropy * (1.5 if (flags & 0x02) else 0.5), 1.0)
         rule_boost  = W_RULE * rule_signal
 
-        # Use MetaLearningCoordinator for CNN + AE fusion
-        meta_fused = self.meta_coordinator.process(cnn_event)
-
-        # Boost the fused score dynamically if it's a known attack class from Tri-Model
         cnn_is_attack = cnn_event.get("is_attack_prob", 0.0) > 0.5
 
+        # Build multi-signal anomaly vector with uncertainty gating.
+        # When GateCNN/latent is confident (prob near 0 or 1), trust local_score.
+        # When uncertain (prob near 0.5), shift weight to latent error signals.
+        gate_prob = cnn_event.get("is_attack_prob", 0.0)
+        latent_score = cnn_event.get("latent_anomaly_score", 0.0)
+        recon_err = cnn_event.get("recon_error", 0.0)
+        pred_err = cnn_event.get("pred_error", 0.0)
+        rollout_err = cnn_event.get("rollout_error", 0.0)
+
+        best_prob = max(gate_prob, latent_score)
+        confidence = abs(best_prob - 0.5) * 2.0
+        w_local = 0.3 + 0.7 * min(confidence, 1.0)
+
+        latent_signal = min(1.0, 2.0 * recon_err + 1.5 * pred_err + 1.0 * rollout_err)
+        blended = w_local * local_score + (1.0 - w_local) * latent_signal
+
         # ✓ FIX: Use corrected signatures (confidence=0.95) from validator to boost decisions
-        # REASON: Validator stores FN/FP corrections with high confidence (0.95)
-        # These should directly boost the fused score to improve accuracy
         db_boost = 0.0
         db_decision_override = None
         if db_memory:
-            # Find corrected signatures: high confidence (>0.85) indicates validator correction
             corrected_sigs = [r for r in db_memory 
                              if r.get("confidence", 0.0) > 0.85]
-            
             if corrected_sigs:
-                # Use the best corrected signature
                 best_corrected = corrected_sigs[0]
                 corrected_conf = best_corrected.get("confidence", 0.0)
                 corrected_decision = best_corrected.get("decision", None)
-                
-                # Boost based on how confident the correction is
-                # confidence=0.95 → boost=0.30, confidence=0.90 → boost=0.25, etc.
-                db_boost = (corrected_conf - 0.60) * 0.5  # Maps 0.85→0.125, 0.95→0.175
-                
-                # If corrected signature is very confident (>0.90), use its decision directly
+                db_boost = (corrected_conf - 0.60) * 0.5
                 if corrected_conf > 0.90 and corrected_decision in DECISIONS:
                     db_decision_override = corrected_decision
-            
-            # Also check for high-similarity matches (even if not corrected)
-            # These provide additional context but don't override decisions
             high_sim_matches = [r for r in db_memory 
                                if r.get("similarity", 0.0) > 0.90 and r.get("confidence", 0.0) > 0.60]
             if high_sim_matches and not db_decision_override:
-                # Add extra boost for high-similarity matches
                 db_boost += 0.10
 
-        fused = (W_LOCAL    * local_score   +
-                 W_SEGMENT  * segment_trend +
-                 W_HISTORY  * anomaly_hist  +
-                 W_DRIFT    * drift_norm    +
-                 retrieval_boost + rule_boost + meta_fused) / 2.0
-        
-        # Apply database boost AFTER base fusion
-        # This ensures corrected signatures (confidence=0.95) directly improve decisions
+        fused = ((W_LOCAL + 0.60) * blended +
+                 W_SEGMENT * segment_trend +
+                 W_HISTORY * anomaly_hist +
+                 W_DRIFT * drift_norm +
+                 retrieval_boost + rule_boost) / 2.0
+
         fused = fused + db_boost
-                 
-        if cnn_is_attack:
-            fused = max(fused, cnn_event.get("is_attack_prob", 0.0) + retrieval_boost)
-        else:
-            # ✓ FIX: During training, don't suppress scores too aggressively
-            # Only suppress if Gate CNN is VERY confident it's normal (prob < 0.15)
-            gate_prob = cnn_event.get("is_attack_prob", 0.0)
-            if gate_prob < 0.15:
-                fused = min(fused, 0.35)  # Suppress only if very confident normal
-            # Otherwise, let other signals (RNN, DB) contribute
-            
+
+        gate_or_latent = local_score + 0.10
+        if gate_or_latent > 0.35:
+            fused = max(fused, gate_or_latent)
+        elif gate_or_latent < 0.15:
+            fused = min(fused, 0.35)
+
         fused = min(max(fused, 0.0), 1.0)
 
         # 4. Adaptive thresholds
@@ -491,9 +495,9 @@ class HybridDecoder:
             decision = db_decision_override
         elif   fused < thresholds["ignore"]: decision = "Ignore"
         elif fused < thresholds["log"]:    decision = "Log"
-        elif fused < thresholds["alert"]:  decision = "Alert"
-        elif fused < thresholds["block"]:  decision = "Block"
-        else:                              decision = "Escalate"
+        elif fused < thresholds["alert"]:  decision = "Monitor"
+        elif fused < thresholds["block"]:  decision = "Alert"
+        else:                              decision = "Block"
 
         # 6. classifyAttack()
         attack_class = cnn_event.get("atk_class", "none")

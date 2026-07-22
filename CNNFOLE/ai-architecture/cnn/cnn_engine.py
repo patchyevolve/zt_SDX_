@@ -127,10 +127,9 @@ class LocalAnalyzer:
     def __init__(self, window=LOCAL_WINDOW):
         self.window = window
         self._buf   = deque(maxlen=window)
-        # Welford online mean/variance for bytes_total and rate_hz
         self._n     = 0
         self._mean  = [0.0, 0.0]
-        self._M2    = [0.0, 0.0]
+        self._var   = [1e-6, 1e-6]
 
     def process(self, payload: dict) -> dict:
         self._buf.append(payload)
@@ -138,18 +137,17 @@ class LocalAnalyzer:
             payload.get("bytes_in", 0) + payload.get("bytes_out", 0),
             payload.get("rate_hz", 0.0),
         ]
-        # Welford update
         self._n += 1
+        lr = 0.02 if self._n >= 20 else 1.0 / max(self._n, 1)
         for i in range(2):
-            delta       = feat[i] - self._mean[i]
-            self._mean[i] += delta / self._n
-            self._M2[i]   += delta * (feat[i] - self._mean[i])
+            delta = feat[i] - self._mean[i]
+            self._mean[i] += lr * delta
+            self._var[i]  = (1 - lr) * self._var[i] + lr * delta * delta
 
         anomaly_score = 0.0
         if self._n >= 4:
             for i in range(2):
-                var   = self._M2[i] / max(self._n - 1, 1)
-                sigma = math.sqrt(max(var, 1e-6))
+                sigma = math.sqrt(max(self._var[i], 1e-6))
                 z     = abs(feat[i] - self._mean[i]) / sigma
                 anomaly_score = max(anomaly_score, z)
             entropy = payload.get("entropy", 0.0)
@@ -178,7 +176,7 @@ class LocalAnalyzer:
         self._buf.clear()
         self._n = 0
         self._mean = [0.0, 0.0]
-        self._M2   = [0.0, 0.0]
+        self._var = [1e-6, 1e-6]
 
 
 class TemporalPredictor:
@@ -278,6 +276,11 @@ class CNNEngine:
         self._adapt_lr = adapt_lr
         self._adapt_threshold = adapt_threshold
         self._adapt_count = 0
+        self._benign_n = 0
+        self._benign_centroid = np.zeros(64, dtype=np.float32)
+        self._benign_var = np.ones(64, dtype=np.float32)
+        self._behavioral_profiles: dict = {}
+        self._behavioral_profile_buffer: dict = defaultdict(lambda: deque(maxlen=100))
         if weights_dir:
             self.load_weights(weights_dir)
 
@@ -354,16 +357,38 @@ class CNNEngine:
 
         # New Pipeline: Gate -> Attack / Normal (AE)
         # ✓ FIX: Pass raw features to gate heuristic, not the 64-dim embedding
-        is_attack_prob = self.gate_cnn.forward(raw_features)
+        heuristic_prob = self.gate_cnn.forward(raw_features)
         atk_class, atk_probs = "none", [0.0]*6
-        recon_error = 0.0
-        
+
+        recon_error = self.autoencoder.forward(x)
+
+        x_arr = np.array(x, dtype=np.float32)
+        if self._benign_n < 100:
+            self._benign_n += 1
+            delta = x_arr - self._benign_centroid
+            self._benign_centroid += delta / self._benign_n
+            self._benign_var += delta * (x_arr - self._benign_centroid)
+        else:
+            lr = 0.02
+            delta = x_arr - self._benign_centroid
+            self._benign_centroid += lr * delta
+            self._benign_var = (1 - lr) * self._benign_var + lr * delta * delta
+
+        if self._benign_n >= 10:
+            var = np.maximum(self._benign_var, 1e-8)
+            mahal = np.sqrt(np.sum((x_arr - self._benign_centroid) ** 2 / var))
+            latent_score = 1.0 - float(np.exp(-mahal / 3.0))
+        else:
+            latent_score = 0.0
+
+        is_attack_prob = min(1.0, heuristic_prob * (1.0 + 0.6 * latent_score))
+
         # Temporal prediction error
         history = self._emb_history[source]
         pred_error = 0.0
         if len(history) >= 1:
             prev_emb = np.array(history[-1], dtype=np.float32)
-            pred_error = self.temporal_predictor.pred_error(prev_emb, np.array(x, dtype=np.float32))
+            pred_error = self.temporal_predictor.pred_error(prev_emb, x_arr)
         history.append(x)
 
         # Latent rollout error: how well does the rollout model predict the next step?
@@ -371,17 +396,33 @@ class CNNEngine:
         rollout_error = 0.0
         if len(rollout_buf) >= 1:
             prev_z = np.array(rollout_buf[-1], dtype=np.float32)
-            rollout_error = self.rollout.rollout_error(prev_z, np.array(x, dtype=np.float32))
+            rollout_error = self.rollout.rollout_error(prev_z, x_arr)
         rollout_buf.append(x)
 
         if is_attack_prob > 0.5:
             atk_class, atk_probs = self.attack_cnn.forward(x)
-            print(f"[CNN Engine] Gate=Attack ({is_attack_prob:.2f}) -> AttackCNN: {atk_class}")
-        else:
-            recon_error = self.autoencoder.forward(x)
-            print(f"[CNN Engine] Gate=Normal ({is_attack_prob:.2f}) -> AE err={recon_error:.4f} pred_err={pred_error:.4f} rollout_err={rollout_error:.4f}")
 
-        anomaly_combined = min(1.0, 0.5 * local["anomaly_score"] + 0.25 * recon_error + 0.15 * pred_error + 0.10 * rollout_error)
+        anomaly_combined = min(1.0, 0.65 * is_attack_prob + 0.15 * recon_error + 0.10 * pred_error + 0.05 * rollout_error + 0.05 * local["anomaly_score"])
+
+        # Per-source behavioral profiler
+        buf = self._behavioral_profile_buffer[source]
+        buf.append(anomaly_combined)
+        if source not in self._behavioral_profiles:
+            self._behavioral_profiles[source] = {"mean": 0.0, "std": 0.1, "count": 0}
+        prof = self._behavioral_profiles[source]
+        if len(buf) >= 10:
+            arr = np.array(buf, dtype=np.float32)
+            new_mean = float(np.mean(arr))
+            new_std = max(float(np.std(arr)), 0.01)
+            lr = 0.1
+            prof["mean"] = (1 - lr) * prof["mean"] + lr * new_mean
+            prof["std"] = (1 - lr) * prof["std"] + lr * new_std
+        prof["count"] += 1
+        if prof["std"] > 0:
+            behavioral_anomaly = min(1.0, max(0.0, (anomaly_combined - prof["mean"]) / prof["std"]) * 0.15)
+        else:
+            behavioral_anomaly = 0.0
+        anomaly_combined = min(1.0, anomaly_combined + behavioral_anomaly)
 
         feature_event = {
             "type":           "cnn_features",
@@ -396,6 +437,8 @@ class CNNEngine:
             "pred_error":     round(pred_error, 6),
             "rollout_error":  round(rollout_error, 6),
             "anomaly_combined": round(anomaly_combined, 4),
+            "latent_anomaly_score": round(latent_score, 4),
+            "behavioral_anomaly": round(behavioral_anomaly, 4),
             # LocalState fields
             "anomaly_score":  local["anomaly_score"],
             "entropy":        local["entropy"],

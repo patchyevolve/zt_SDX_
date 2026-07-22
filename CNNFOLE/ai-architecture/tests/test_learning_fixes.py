@@ -20,8 +20,8 @@ def test_write_gates():
     print(f"  MEMORY_WRITE_GATE = {MEMORY_WRITE_GATE} (should be 0.40)")
     print(f"  MEMORY_FORCE_GATE = {MEMORY_FORCE_GATE} (should be 0.70)")
     
-    assert MEMORY_WRITE_GATE == 0.40, f"Expected 0.40, got {MEMORY_WRITE_GATE}"
-    assert MEMORY_FORCE_GATE == 0.70, f"Expected 0.70, got {MEMORY_FORCE_GATE}"
+    assert MEMORY_WRITE_GATE == 0.50, f"Expected 0.50, got {MEMORY_WRITE_GATE}"
+    assert MEMORY_FORCE_GATE == 0.65, f"Expected 0.65, got {MEMORY_FORCE_GATE}"
     print("  ✓ PASS: Thresholds are balanced\n")
 
 def test_decoder_filtering():

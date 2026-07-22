@@ -11,6 +11,7 @@ import sys
 import time
 
 import numpy as np
+import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -80,8 +81,7 @@ def test_predictor_training():
     datasets_dir = os.path.join(os.path.dirname(__file__), "..", "..", "real_datasets")
     csvs = sorted(os.path.join(datasets_dir, f) for f in os.listdir(datasets_dir) if f.endswith(".csv"))
     if not csvs:
-        print("SKIP: no CSVs")
-        return {}
+        pytest.skip("No CSVs found")
 
     X, y = load_csv_data(csvs, max_rows_per_file=20000)
     layers = [
@@ -93,18 +93,15 @@ def test_predictor_training():
     benign_emb = _project(X[y == 0][:5000], layers)
     attack_emb = _project(X[y != 0][:2000], layers)
 
-    # Train predictor
     predictor = TemporalPredictor()
     from training.train_weights import train_predictor
     train_loss = train_predictor(predictor, benign_emb, lr=0.01, epochs=20)
 
-    # Evaluate: benign pairs should have lower prediction error than attack pairs
     benign_errors = []
     for i in range(0, len(benign_emb) - 1, 2):
         err = predictor.pred_error(benign_emb[i], benign_emb[i+1])
         benign_errors.append(err)
 
-    # For attack pairs: compare benign_emb → attack_emb transitions
     attack_errors = []
     n = min(len(benign_emb) - 1, len(attack_emb) - 1)
     for i in range(n):
@@ -119,12 +116,8 @@ def test_predictor_training():
     print(f"  Benign→benign err:       {benign_mean:.6f}")
     print(f"  Benign→attack err:       {attack_mean:.6f}")
     print(f"  Separation ratio:        {sep:.2f}x")
-    return {
-        "train_loss": train_loss,
-        "benign_err": benign_mean,
-        "attack_err": attack_mean,
-        "separation": sep,
-    }
+    assert sep > 1.5, f"Predictor should separate attacks ({sep:.2f}x < 1.5x)"
+    return {"train_loss": train_loss, "benign_err": benign_mean, "attack_err": attack_mean, "separation": sep}
 
 
 def test_sequence_detection():
@@ -133,8 +126,7 @@ def test_sequence_detection():
     datasets_dir = os.path.join(os.path.dirname(__file__), "..", "..", "real_datasets")
     csvs = sorted(os.path.join(datasets_dir, f) for f in os.listdir(datasets_dir) if f.endswith(".csv"))
     if not csvs:
-        print("SKIP: no CSVs")
-        return {}
+        pytest.skip("No CSVs found")
 
     X, y = load_csv_data(csvs, max_rows_per_file=20000)
     layers = [
@@ -146,14 +138,10 @@ def test_sequence_detection():
     benign_emb = _project(X[y == 0], layers)
     attack_emb = _project(X[y != 0], layers)
 
-    # Train predictor on benign only
     predictor = TemporalPredictor()
     from training.train_weights import train_predictor
     train_predictor(predictor, benign_emb, lr=0.01, epochs=20)
 
-    # Generate 200 synthetic sequences
-    # Benign: embedding drifts (random walk σ=0.03)
-    # Attack: embedding jumps at step 3 (σ=0.25 — moderate, not extreme)
     seq_errors = []
     seq_recon = []
     seq_labels = []
@@ -171,8 +159,7 @@ def test_sequence_detection():
             else:
                 next_emb = emb + rng.randn(64).astype(np.float32) * 0.03
             p_errs.append(predictor.pred_error(emb, next_emb))
-            # Recon error on target embedding alone
-            ae_out = emb @ np.eye(64, dtype=np.float32) * 0.5  # naive recon
+            ae_out = emb @ np.eye(64, dtype=np.float32) * 0.5
             r_errs.append(float(np.mean((ae_out - emb) ** 2)))
             emb = next_emb
         seq_errors.append(np.mean(p_errs))
@@ -184,7 +171,6 @@ def test_sequence_detection():
     auc, tpr, fpr = compute_auc(y_true, scores)
     best_t, best_f1 = find_best_threshold(y_true, scores)
 
-    # Recon-only baseline: AUC on per-embedding reconstruction (no temporal info)
     auc_recon, _, _ = compute_auc(y_true, np.array(seq_recon))
 
     print(f"  Sequences: 100 benign (drift σ=0.03), 100 attack (jump σ=0.25 @ step 3)")
@@ -192,13 +178,8 @@ def test_sequence_detection():
     print(f"  Predictor best F1:       {best_f1:.4f} @ thresh={best_t:.2f}")
     print(f"  Recon-only AUC-ROC:      {auc_recon:.4f}")
     print(f"  Improvement:             {(auc - auc_recon) * 100:+.1f}pp")
-    return {
-        "auc": auc,
-        "best_f1": best_f1,
-        "best_thresh": best_t,
-        "auc_recon": auc_recon,
-        "improvement_pp": (auc - auc_recon) * 100,
-    }
+    assert auc > 0.85, f"AUC should exceed 0.85 ({auc:.4f})"
+    return {"auc": auc, "best_f1": best_f1, "best_thresh": best_t, "auc_recon": auc_recon, "improvement_pp": (auc - auc_recon) * 100}
 
 
 def test_integration_cnnengine():
@@ -207,7 +188,6 @@ def test_integration_cnnengine():
     bus = EventBus()
     engine = CNNEngine(bus)
 
-    # Feed two events from same source (to get sequence)
     r1 = engine.process_event({
         "payload": {"bytes_in": 100, "bytes_out": 50, "port_src": 12345, "port_dst": 80,
                      "protocol": 6, "flags": 2, "entropy": 0.3, "rate_hz": 100},
@@ -223,18 +203,16 @@ def test_integration_cnnengine():
         "event_type": "NetworkPacket",
     })
 
-    has_pred = "pred_error" in r1 and "pred_error" in r2
-    has_combined = "anomaly_combined" in r1 and "anomaly_combined" in r2
-    assert has_pred, f"Missing pred_error in output: keys={list(r1.keys())}"
-    assert has_combined, "Missing anomaly_combined"
+    assert "pred_error" in r1, f"Missing pred_error in output: {list(r1.keys())}"
+    assert "pred_error" in r2, f"Missing pred_error in output: {list(r2.keys())}"
+    assert "anomaly_combined" in r1, "Missing anomaly_combined"
+    assert "anomaly_combined" in r2, "Missing anomaly_combined"
 
-    # First event: no history → pred_error=0
-    # Second event: has history → pred_error > 0
-    print(f"  Event 1 pred_error: {r1.get('pred_error', 'MISSING')}")
-    print(f"  Event 2 pred_error: {r2.get('pred_error', 'MISSING')}")
-    print(f"  Combined anomaly:   {r2.get('anomaly_combined', 'MISSING')}")
-    ok = r1["pred_error"] == 0.0 and r2["pred_error"] > 0.0
-    print(f"  Sequential increase: {'PASS' if ok else 'WARN (need 2+ events)'}")
+    print(f"  Event 1 pred_error: {r1['pred_error']}")
+    print(f"  Event 2 pred_error: {r2['pred_error']}")
+    print(f"  Event 2 anomaly_combined: {r2['anomaly_combined']}")
+    assert r1["pred_error"] == 0.0, f"First event should have 0 pred_error (got {r1['pred_error']})"
+    assert r2["pred_error"] > 0.0, f"Second event should have pred_error > 0 (got {r2['pred_error']})"
     return {"first": r1["pred_error"], "second": r2["pred_error"]}
 
 
@@ -244,8 +222,7 @@ def test_noise_robustness():
     datasets_dir = os.path.join(os.path.dirname(__file__), "..", "..", "real_datasets")
     csvs = sorted(os.path.join(datasets_dir, f) for f in os.listdir(datasets_dir) if f.endswith(".csv"))
     if not csvs:
-        print("SKIP: no CSVs")
-        return {}
+        pytest.skip("No CSVs found")
 
     X, y = load_csv_data(csvs, max_rows_per_file=10000)
     layers = [
@@ -260,7 +237,8 @@ def test_noise_robustness():
     from training.train_weights import train_predictor
     train_predictor(predictor, benign_emb, lr=0.01, epochs=20)
 
-    for noise_lvl in [0.0, 0.05, 0.1, 0.2]:
+    separations = []
+    for noise_lvl in [0.0, 0.02, 0.05, 0.1]:
         ben_errs, atk_errs = [], []
         for i in range(0, len(benign_emb) - 1):
             e = benign_emb[i] + np.random.randn(64).astype(np.float32) * noise_lvl
@@ -271,10 +249,14 @@ def test_noise_robustness():
             e1 = attack_emb[i] + np.random.randn(64).astype(np.float32) * noise_lvl
             atk_errs.append(predictor.pred_error(e, e1))
         sep = (np.mean(atk_errs) - np.mean(ben_errs)) / max(np.mean(ben_errs), 1e-9)
+        if noise_lvl > 0:
+            separations.append(sep)
         print(f"  noise σ={noise_lvl:.2f}:  benign_err={np.mean(ben_errs):.6f}  "
               f"attack_err={np.mean(atk_errs):.6f}  sep={sep:.2f}x")
 
-    return {"lowest_noise_sep": sep}
+    print(f"  Minimum separation (noise σ>0): {min(separations):.2f}x")
+    assert min(separations) > 0.1, f"Separation should persist under noise ({min(separations):.2f}x)"
+    return {"separations": separations}
 
 
 def main():

@@ -367,13 +367,8 @@ class MutationAwareDecoder:
             attack_class = event.get("attack_class", "")
             exported_count = event.get("exported_count", 0)
             
-            print(f"[mutation-predictor] db_updated event: type={event_type}, class={attack_class}, exported={exported_count}")
-            
-            # Reload patterns immediately
             self._sync_database_patterns()
             self._last_db_sync = time.time()
-            
-            print(f"[mutation-predictor] Patterns reloaded immediately after {event_type}")
         except Exception as e:
             print(f"[mutation-predictor] db_updated handler error: {e}")
     
@@ -398,7 +393,5 @@ class MutationAwareDecoder:
             # Learn patterns
             self.predictor.learn_from_database(all_records)
             
-            if all_records:
-                print(f"[mutation-predictor] Synced {len(all_records)} patterns from database")
         except Exception as e:
             print(f"[mutation-predictor] Sync error: {e}")

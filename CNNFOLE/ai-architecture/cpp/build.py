@@ -17,6 +17,10 @@ build_type = "Debug" if "--debug" in sys.argv else "Release"
 
 BUILD.mkdir(exist_ok=True)
 
+# Wipe stale CMake cache (e.g. from cross-platform moves)
+shutil.rmtree(BUILD, ignore_errors=True)
+BUILD.mkdir(exist_ok=True)
+
 # Configure
 subprocess.check_call([
     "cmake", str(ROOT),
